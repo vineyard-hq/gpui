@@ -2194,6 +2194,9 @@ impl PlatformWindow for MacWindow {
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
         this.renderer.draw(scene);
+        if let FrameSource::DisplayLink(Some(frame_source)) = &this.frame_source {
+            frame_source.did_present();
+        }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
     }
@@ -3614,10 +3617,18 @@ extern "C" fn step(view: *mut c_void) {
     let view = view as *mut AnyObject;
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
+    if let FrameSource::DisplayLink(Some(frame_source)) = &lock.frame_source
+        && frame_source.take_skip_tick()
+    {
+        return;
+    }
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
         let signal = match &lock.frame_source {
-            FrameSource::DisplayLink(Some(frame_source)) => frame_source.take_signal(),
+            FrameSource::DisplayLink(Some(frame_source)) => {
+                frame_source.begin_frame();
+                frame_source.take_signal()
+            }
             _ => None,
         };
         let (signal_at, signal_source) = signal.map_or(
@@ -3630,7 +3641,16 @@ extern "C" fn step(view: *mut c_void) {
             signal_source,
             ..Default::default()
         });
-        window_state.lock().request_frame_callback = Some(callback);
+        let mut lock = window_state.lock();
+        lock.request_frame_callback = Some(callback);
+        let drawable_wait = lock.renderer.drawable_wait();
+        let gpu_time = lock.renderer.last_gpu_time();
+        if let Some(wait) = drawable_wait
+            && let FrameSource::DisplayLink(Some(frame_source)) = &lock.frame_source
+        {
+            frame_source.did_wait_for_drawable(wait, gpu_time);
+        }
+        drop(lock);
         native_views::check_pointer_after_frame(&window_state);
     }
 }

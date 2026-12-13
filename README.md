@@ -1,6 +1,6 @@
 # gpui
 
-[Sonora](https://github.com/sonorahq/sonora)'s fork of [GPUI](https://github.com/zed-industries/zed),
+[Musicat](https://github.com/vineyard-hq/musicat-desktop)'s fork of [GPUI](https://github.com/zed-industries/zed),
 the GPU-accelerated UI framework behind Zed. Everything below works on wgpu, Metal and DirectX.
 
 ## What the fork adds

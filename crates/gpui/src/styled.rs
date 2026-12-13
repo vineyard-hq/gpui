@@ -138,9 +138,7 @@ pub trait Styled: Sized {
     /// Only the width is clipped, so descenders reaching below a tight line height stay whole.
     /// [Docs](https://tailwindcss.com/docs/text-overflow#truncate)
     fn truncate(self) -> Self {
-        self.overflow_x_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
+        self.overflow_x_hidden().whitespace_nowrap().text_ellipsis()
     }
 
     /// Sets number of lines to show before truncating the text.
@@ -845,6 +843,12 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Keep the same optical design while the rendered size animates.
+    fn optical_size(mut self, reference_size: Pixels) -> Self {
+        self.text_style().optical_size = Some(Font::optical_points(reference_size));
+        self
+    }
+
     /// Sets the font of this element and its children.
     fn font(mut self, font: Font) -> Self {
         let Font {
@@ -853,6 +857,7 @@ pub trait Styled: Sized {
             fallbacks,
             weight,
             style,
+            optical_size,
             letter_spacing,
         } = font;
 
@@ -862,6 +867,7 @@ pub trait Styled: Sized {
         text_style.font_weight = Some(weight);
         text_style.font_style = Some(style);
         text_style.font_fallbacks = fallbacks;
+        text_style.optical_size = optical_size;
         text_style.letter_spacing = Some(letter_spacing);
 
         self

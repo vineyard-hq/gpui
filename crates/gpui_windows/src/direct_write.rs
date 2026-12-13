@@ -24,8 +24,10 @@ use windows_numerics::Vector2;
 use crate::*;
 use gpui::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct FontInfo {
+    layout_weight: DWRITE_FONT_WEIGHT,
+    optical_size: Option<OpticalSize>,
     font_family_h: HSTRING,
     font_face: IDWriteFontFace3,
     features: IDWriteTypography,
@@ -363,6 +365,7 @@ impl DirectWriteState {
             weight,
             style,
             letter_spacing: _,
+            optical_size,
         }: &Font,
         collection: &IDWriteFontCollection1,
         factory: &IDWriteFactory5,
@@ -399,7 +402,14 @@ impl DirectWriteState {
                         .log_err()
                         .flatten()
                 });
+                let optical_size = OpticalSize::new(&font_face, optical_size);
+                let layout_weight = match optical_size.is_some() {
+                    true => font_weight_to_dwrite(weight),
+                    false => unsafe { font_face.GetWeight() },
+                };
                 let font_info = FontInfo {
+                    layout_weight,
+                    optical_size,
                     font_family_h: font_family_h.clone(),
                     font_face,
                     features: direct_write_features,
@@ -512,7 +522,7 @@ impl DirectWriteState {
                     .CreateTextFormat(
                         &font_info.font_family_h,
                         collection,
-                        font_info.font_face.GetWeight(),
+                        font_info.layout_weight,
                         font_info.font_face.GetStyle(),
                         DWRITE_FONT_STRETCH_NORMAL,
                         font_size.as_f32(),
@@ -536,6 +546,7 @@ impl DirectWriteState {
                     startPosition: utf16_offset,
                     length: current_text_utf16_length,
                 };
+                font_info.apply_optical_size(&layout, font_size, text_range)?;
                 layout.SetTypography(&font_info.features, text_range)?;
                 utf16_offset += current_text_utf16_length;
 
@@ -566,14 +577,15 @@ impl DirectWriteState {
                 utf16_offset += current_text_utf16_length;
                 text_layout.SetFontCollection(collection, text_range)?;
                 text_layout.SetFontFamilyName(&font_info.font_family_h, text_range)?;
-                let font_size = if break_ligatures {
+                let run_size = if break_ligatures {
                     font_size.as_f32().next_up()
                 } else {
                     font_size.as_f32()
                 };
-                text_layout.SetFontSize(font_size, text_range)?;
+                text_layout.SetFontSize(run_size, text_range)?;
                 text_layout.SetFontStyle(font_info.font_face.GetStyle(), text_range)?;
-                text_layout.SetFontWeight(font_info.font_face.GetWeight(), text_range)?;
+                text_layout.SetFontWeight(font_info.layout_weight, text_range)?;
+                font_info.apply_optical_size(&text_layout, font_size, text_range)?;
                 text_layout.SetTypography(&font_info.features, text_range)?;
 
                 break_ligatures = !break_ligatures;
@@ -1365,6 +1377,18 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                             .select_and_cache_font(context.components, &font)
                             .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
                     };
+                    // A family and weight alone lose the optical size selected by layout.
+                    // Retain the exact face for rasterization and keep its COM key alive.
+                    let fonts = &mut context.text_system.fonts;
+                    let font_id = if fonts[font_id.0].font_face != *font_face {
+                        let mut instance = fonts[font_id.0].clone();
+                        instance.font_face = font_face.clone();
+                        let id = FontId(fonts.len());
+                        fonts.push(instance);
+                        id
+                    } else {
+                        font_id
+                    };
                     context
                         .text_system
                         .font_info_cache
@@ -1650,6 +1674,60 @@ fn get_font_names_from_collection(
     }
 }
 
+/// The face's supported range and an optional stable size for animated text.
+#[derive(Clone, Debug)]
+struct OpticalSize {
+    range: DWRITE_FONT_AXIS_RANGE,
+    fixed: Option<u16>,
+}
+
+impl OpticalSize {
+    /// Query the resource once per font, outside the layout hot path.
+    fn new(face: &IDWriteFontFace3, fixed: Option<u16>) -> Option<Self> {
+        let face = face.cast::<IDWriteFontFace5>().ok()?;
+        unsafe {
+            let resource = face.GetFontResource().ok()?;
+            let mut ranges =
+                vec![DWRITE_FONT_AXIS_RANGE::default(); resource.GetFontAxisCount() as usize];
+            resource.GetFontAxisRanges(&mut ranges).ok()?;
+            let range = ranges
+                .into_iter()
+                .find(|r| r.axisTag == DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE)?;
+            Some(Self { range, fixed })
+        }
+    }
+
+    fn points(&self, size: Pixels) -> f32 {
+        f32::from(self.fixed.unwrap_or_else(|| Font::optical_points(size)))
+            .clamp(self.range.minValue, self.range.maxValue)
+    }
+}
+
+impl FontInfo {
+    /// DirectWrite's automatic mode creates a separate face for each fractional size.
+    fn apply_optical_size(
+        &self,
+        layout: &IDWriteTextLayout,
+        size: Pixels,
+        range: DWRITE_TEXT_RANGE,
+    ) -> Result<()> {
+        if let Some(axis) = &self.optical_size
+            && let Ok(variable) = layout.cast::<IDWriteTextLayout4>()
+        {
+            unsafe {
+                variable.SetFontAxisValues(
+                    &[DWRITE_FONT_AXIS_VALUE {
+                        axisTag: axis.range.axisTag,
+                        value: axis.points(size),
+                    }],
+                    range,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<Font> {
     let localized_family_name = unsafe { font_face.GetFamilyNames().log_err() }?;
     let family_name = get_name(localized_family_name, locale).log_err()?;
@@ -1662,6 +1740,7 @@ fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<F
         style: font_style_from_dwrite(style),
         fallbacks: None,
         letter_spacing: Default::default(),
+        optical_size: None,
     })
 }
 
@@ -1844,6 +1923,28 @@ mod tests {
     use gpui::{Font, FontWeight, PlatformTextSystem, TextRun, TextSystem, WindowTextSystem, px};
     use std::sync::Arc;
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+
+    #[test]
+    fn optical_sizes_are_bounded_and_can_be_pinned_during_animation() {
+        let mut axis = super::OpticalSize {
+            range: super::DWRITE_FONT_AXIS_RANGE {
+                axisTag: super::DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE,
+                minValue: 17.,
+                maxValue: 28.,
+            },
+            fixed: None,
+        };
+        let mut sizes = (0..1000).map(|i| px(10. + i as f32 * 0.04));
+        let points = sizes
+            .clone()
+            .map(|s| axis.points(s).to_bits())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(points.len(), 12);
+        assert_eq!(axis.points(px(15.)), 17.);
+        assert_eq!(axis.points(px(32.)), 24.);
+        axis.fixed = Some(Font::optical_points(px(32.)));
+        assert!(sizes.all(|s| axis.points(s) == 24.));
+    }
 
     #[test]
     fn tabs_preserve_native_advances_and_cursor() -> Result<()> {
