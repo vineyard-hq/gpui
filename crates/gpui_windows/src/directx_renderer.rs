@@ -3473,6 +3473,108 @@ fn render_fixture_cases() -> anyhow::Result<()> {
     result
 }
 
+/// An image drawn scaled at a fractional offset keeps its edge, where the linear sampler would
+/// otherwise blend in the image the atlas packed next to it.
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn a_moving_image_never_samples_its_neighbour() -> Result<()> {
+    use std::borrow::Cow;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::w;
+
+    const SIDE: i32 = 16;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            w!("atlas padding"),
+            WS_POPUP,
+            0,
+            0,
+            64,
+            64,
+            None,
+            None,
+            None,
+            None,
+        )?
+    };
+    let result = (|| {
+        let devices = DirectXDevices::new()?;
+        let mut renderer = DirectXRenderer::new(hwnd, &devices, true)?;
+        let atlas = renderer.sprite_atlas();
+        let insert = |id: usize, texel: u8| -> Result<AtlasTile> {
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            });
+            let bytes = vec![texel; (SIDE * SIDE * 4) as usize];
+            atlas
+                .get_or_insert_with(key, &mut || {
+                    Ok(Some((
+                        size(DevicePixels(SIDE), DevicePixels(SIDE)),
+                        Cow::Owned(bytes.clone()),
+                    )))
+                })?
+                .context("the image gets a tile")
+        };
+        // The atlas packs the white image first, so the black one lies right beside it.
+        insert(1, 0xff)?;
+        let black = insert(2, 0x00)?;
+
+        let full = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: size(ScaledPixels(64.), ScaledPixels(64.)),
+        };
+        let bounds = Bounds {
+            origin: point(ScaledPixels(10.4), ScaledPixels(10.6)),
+            size: size(ScaledPixels(40.), ScaledPixels(40.)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds: full,
+            content_mask: ContentMask { bounds: full },
+            background: gpui::black().into(),
+            border_color: gpui::black(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+            corner_smoothing: 0.,
+            pad: 0,
+        });
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile: black,
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+        });
+        scene.finish();
+
+        renderer.resize(size(DevicePixels(64), DevicePixels(64)))?;
+        let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
+
+        let brightest = image
+            .pixels()
+            .map(|pixel| pixel.0[..3].iter().copied().max().unwrap_or(0))
+            .max()
+            .unwrap_or(0);
+        anyhow::ensure!(
+            brightest <= 2,
+            "the black image's edge picked up {brightest}/255 from its neighbour"
+        );
+        Ok(())
+    })();
+    unsafe {
+        DestroyWindow(hwnd)?;
+    }
+    result
+}
+
 /// Backdrops mixed into what they cover, pixel for pixel. The mix used to take two blended draws
 /// into an 8-bit target, and at some opacities each rounded half a step the same way, so a run
 /// of faded strips over a flat colour came out with lines one step darker than the colour.

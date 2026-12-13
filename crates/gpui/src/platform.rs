@@ -1995,6 +1995,11 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                         let tile = self.backend.insert(kind, padded_size, &padded)?;
                         inset_tile(tile, SVG_TILE_PADDING)
                     }
+                    AtlasKey::Image(_) if packs_with_border(size) => {
+                        let (padded_size, padded) = pad_image(size, &bytes);
+                        let tile = self.backend.insert(kind, padded_size, &padded)?;
+                        inset_tile(tile, IMAGE_TILE_PADDING)
+                    }
                     _ => self.backend.insert(kind, size, &bytes)?,
                 };
                 entry.insert(tile);
@@ -2028,6 +2033,62 @@ fn pad_alpha_mask(size: Size<DevicePixels>, bytes: &[u8]) -> (Size<DevicePixels>
         for (row, source) in bytes.chunks_exact(width).take(height).enumerate() {
             let start = (row + pad) * padded_width + pad;
             padded[start..start + width].copy_from_slice(source);
+        }
+    }
+    let padded_size = Size {
+        width: DevicePixels(padded_width as i32),
+        height: DevicePixels(padded_height as i32),
+    };
+    (padded_size, padded)
+}
+
+/// Texels kept around every packed image tile, each a copy of the image's nearest edge texel. An
+/// image drawn scaled or at a fractional offset makes the linear sampler read up to one texel past
+/// the tile's edge, which would otherwise blend in the image packed next to it. Copies of the edge
+/// keep the border as opaque as the image, where transparent texels would fade it.
+const IMAGE_TILE_PADDING: i32 = 1;
+
+/// The default atlas side every backend packs smaller images into. An image that already fills a
+/// default-sized texture on both sides, or exceeds it on either side, gets its own texture or
+/// keeps fitting up to the largest texture the device allows without overflowing it.
+const PACKED_IMAGE_SIDE: i32 = 1024;
+
+/// Whether an image of `size` can be packed beside others in a default-sized atlas and so needs a
+/// border.
+fn packs_with_border(size: Size<DevicePixels>) -> bool {
+    size.width.0.min(size.height.0) < PACKED_IMAGE_SIDE
+        && size.width.0.max(size.height.0) <= PACKED_IMAGE_SIDE
+}
+
+/// Copies a four-bytes-per-texel image into the middle of a buffer that is
+/// [`IMAGE_TILE_PADDING`] larger on every side, filling the border with its edge texels.
+fn pad_image(size: Size<DevicePixels>, bytes: &[u8]) -> (Size<DevicePixels>, Vec<u8>) {
+    const TEXEL: usize = 4;
+    let width = size.width.0.max(0) as usize;
+    let height = size.height.0.max(0) as usize;
+    let pad = IMAGE_TILE_PADDING as usize;
+    let padded_width = width + 2 * pad;
+    let padded_height = height + 2 * pad;
+    let stride = padded_width * TEXEL;
+    let mut padded = vec![0u8; stride * padded_height];
+    if width > 0 && height > 0 {
+        for (row, source) in bytes.chunks_exact(width * TEXEL).take(height).enumerate() {
+            let line = &mut padded[(row + pad) * stride..(row + pad + 1) * stride];
+            line[pad * TEXEL..(pad + width) * TEXEL].copy_from_slice(source);
+            let (first, last) = (&source[..TEXEL], &source[(width - 1) * TEXEL..]);
+            for texel in 0..pad {
+                line[texel * TEXEL..(texel + 1) * TEXEL].copy_from_slice(first);
+                let right = pad + width + texel;
+                line[right * TEXEL..(right + 1) * TEXEL].copy_from_slice(last);
+            }
+        }
+        for row in 0..pad {
+            padded.copy_within(pad * stride..(pad + 1) * stride, row * stride);
+            let bottom = pad + height + row;
+            padded.copy_within(
+                (pad + height - 1) * stride..(pad + height) * stride,
+                bottom * stride,
+            );
         }
     }
     let padded_size = Size {
@@ -3860,6 +3921,7 @@ mod atlas_tests {
     struct RecordingAtlasBackend {
         insert_calls: u32,
         fail_next_insert: bool,
+        inserted: Vec<(Size<DevicePixels>, Vec<u8>)>,
         removed_tiles: Vec<AtlasTile>,
     }
 
@@ -3868,12 +3930,13 @@ mod atlas_tests {
             &mut self,
             kind: AtlasTextureKind,
             size: Size<DevicePixels>,
-            _bytes: &[u8],
+            bytes: &[u8],
         ) -> Result<AtlasTile> {
             self.insert_calls += 1;
             if std::mem::take(&mut self.fail_next_insert) {
                 anyhow::bail!("backend failed");
             }
+            self.inserted.push((size, bytes.to_vec()));
             Ok(AtlasTile {
                 texture_id: AtlasTextureId { index: 0, kind },
                 tile_id: TileId(self.insert_calls),
@@ -3961,6 +4024,93 @@ mod atlas_tests {
         assert_eq!(reset_calls, 1);
         assert!(!state.contains(&other_key));
         assert_eq!(state.backend.removed_tiles, vec![tile]);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_images_are_edge_padded_and_inset() -> Result<()> {
+        let mut state = AtlasState::new(RecordingAtlasBackend::default());
+        let a = [10, 20, 30, 40];
+        let b = [50, 60, 70, 80];
+        let c = [90, 100, 110, 120];
+        let d = [130, 140, 150, 160];
+        let mut source = Vec::with_capacity(4 * 4);
+        for texel in [a, b, c, d] {
+            source.extend_from_slice(&texel);
+        }
+        let image_size = Size {
+            width: DevicePixels(2),
+            height: DevicePixels(2),
+        };
+
+        let tile = state
+            .get_or_insert_with(image_key(1), &mut || {
+                Ok(Some((image_size, Cow::Borrowed(&source))))
+            })?
+            .context("builder should produce a tile")?;
+
+        assert_eq!(tile.padding, IMAGE_TILE_PADDING as u32);
+        assert_eq!(
+            tile.bounds,
+            Bounds {
+                origin: Point {
+                    x: DevicePixels(IMAGE_TILE_PADDING),
+                    y: DevicePixels(IMAGE_TILE_PADDING),
+                },
+                size: image_size,
+            }
+        );
+
+        let (uploaded_size, uploaded_bytes) = &state.backend.inserted[0];
+        assert_eq!(
+            *uploaded_size,
+            Size {
+                width: DevicePixels(4),
+                height: DevicePixels(4),
+            }
+        );
+        let mut expected = Vec::with_capacity(16 * 4);
+        for texel in [a, a, b, b, a, a, b, b, c, c, d, d, c, c, d, d] {
+            expected.extend_from_slice(&texel);
+        }
+        assert_eq!(uploaded_bytes, &expected);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_and_full_atlas_images_stay_unpadded() -> Result<()> {
+        let mut state = AtlasState::new(RecordingAtlasBackend::default());
+        let packed_cover = Size {
+            width: DevicePixels(640),
+            height: DevicePixels(640),
+        };
+        let packed_banner = Size {
+            width: DevicePixels(PACKED_IMAGE_SIDE),
+            height: DevicePixels(512),
+        };
+        let full_atlas = Size {
+            width: DevicePixels(PACKED_IMAGE_SIDE),
+            height: DevicePixels(PACKED_IMAGE_SIDE),
+        };
+        let oversized = Size {
+            width: DevicePixels(16384),
+            height: DevicePixels(512),
+        };
+
+        assert!(packs_with_border(packed_cover));
+        assert!(packs_with_border(packed_banner));
+        assert!(!packs_with_border(full_atlas));
+        assert!(!packs_with_border(oversized));
+
+        let tile = state
+            .get_or_insert_with(image_key(1), &mut || {
+                Ok(Some((full_atlas, Cow::Borrowed(&[]))))
+            })?
+            .context("builder should produce a tile")?;
+        assert_eq!(tile.padding, 0);
+        assert_eq!(tile.bounds.origin, Point::default());
+        assert_eq!(tile.bounds.size, full_atlas);
+        assert_eq!(state.backend.inserted[0].0, full_atlas);
         Ok(())
     }
 }

@@ -61,13 +61,14 @@ use dispatch2::{
     _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
 };
 use gpui::{FrameRequestSource, PlatformFrameSignal};
-use gpui_apple::display_link::MetalFrameSource;
+use gpui_apple::display_link::{FrameDeadline, MetalFrameSource, PresentQueuePacing};
 use gpui_util::ResultExt;
 use scheduler::Instant;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, btree_map},
     ffi::c_void,
+    ops::Range,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -98,6 +99,7 @@ struct DisplayLinkSubscriber {
     id: SubscriberId,
     frame_requests: DispatchRetained<DispatchSource>,
     signal: Arc<PlatformFrameSignal>,
+    deadline: Arc<Mutex<Option<FrameDeadline>>>,
 }
 
 // SAFETY: Both fields wrapping raw pointers are refcounted handles to
@@ -129,18 +131,26 @@ fn debug_assert_main_thread() {
 unsafe extern "C" fn display_link_output_callback(
     _display_link_out: *mut sys::CVDisplayLink,
     current_time: *const sys::CVTimeStamp,
-    _output_time: *const sys::CVTimeStamp,
+    output_time: *const sys::CVTimeStamp,
     _flags_in: i64,
     _flags_out: *mut i64,
     display_id: *mut c_void,
 ) -> i32 {
+    // Instant cannot be constructed from Mach ticks, so sample both clock domains.
+    let current_host_time = objc2_core_video::CVGetCurrentHostTime();
+    let received_at = Instant::now();
+    let host_clock_frequency = objc2_core_video::CVGetHostClockFrequency();
+    // SAFETY: CoreVideo owns these timestamps for the lifetime of the callback.
+    let current_time = unsafe { current_time.as_ref() };
+    let output_time = unsafe { output_time.as_ref() };
+    let deadline = frame_deadline_from_cv_timestamps(
+        current_time,
+        output_time,
+        current_host_time,
+        host_clock_frequency,
+        received_at,
+    );
     let signal_at = PlatformFrameSignal::capture(|| {
-        // Instant cannot be constructed from Mach ticks, so sample both clock domains.
-        let current_host_time = objc2_core_video::CVGetCurrentHostTime();
-        let received_at = Instant::now();
-        let host_clock_frequency = objc2_core_video::CVGetHostClockFrequency();
-        // SAFETY: CoreVideo owns this timestamp for the lifetime of the callback.
-        let current_time = unsafe { current_time.as_ref() };
         frame_request_instant(
             current_time,
             current_host_time,
@@ -157,10 +167,64 @@ unsafe extern "C" fn display_link_output_callback(
                     .signal
                     .record(signal_at, FrameRequestSource::NativeCallback);
             }
+            *subscriber
+                .deadline
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = deadline;
             subscriber.frame_requests.merge_data(1);
         }
     }
     0
+}
+
+/// Computes a tick's deadline from CoreVideo timestamps using a paired
+/// host-clock sample. Returns `None` if neither the timestamp delta nor the
+/// refresh period gives a positive interval.
+fn frame_deadline_from_cv_timestamps(
+    current_time: Option<&sys::CVTimeStamp>,
+    output_time: Option<&sys::CVTimeStamp>,
+    current_host_time: u64,
+    host_clock_frequency: f64,
+    now_instant: std::time::Instant,
+) -> Option<FrameDeadline> {
+    if !host_clock_frequency.is_finite() || host_clock_frequency <= 0.0 {
+        return None;
+    }
+    let valid_host_time = |timestamp: Option<&sys::CVTimeStamp>| {
+        timestamp
+            .filter(|ts| ts.version == 0 && ts.flags & sys::kCVTimeStampHostTimeValid != 0)
+            .map(|ts| ts.host_time as f64 / host_clock_frequency)
+    };
+    let current_secs = valid_host_time(current_time);
+    let output_secs = valid_host_time(output_time);
+    let duration = refresh_period_seconds(current_time)
+        .or_else(|| refresh_period_seconds(output_time))
+        .unwrap_or(0.0);
+    let now = current_host_time as f64 / host_clock_frequency;
+    let (timestamp, target_timestamp) = match (current_secs, output_secs) {
+        (Some(ts), Some(target)) => (ts, target),
+        (None, Some(target)) => (target, target),
+        (_, None) => (0.0, 0.0),
+    };
+    FrameDeadline::new(timestamp, target_timestamp, duration, now, now_instant)
+}
+
+fn refresh_period_seconds(timestamp: Option<&sys::CVTimeStamp>) -> Option<f64> {
+    let timestamp = timestamp.filter(|ts| {
+        ts.version == 0
+            && ts.flags & sys::kCVTimeStampVideoRefreshPeriodValid != 0
+            && ts.video_refresh_period > 0
+            && ts.video_time_scale > 0
+    })?;
+    let nominal = timestamp.video_refresh_period as f64 / timestamp.video_time_scale as f64;
+    if timestamp.flags & sys::kCVTimeStampRateScalarValid != 0
+        && timestamp.rate_scalar.is_finite()
+        && timestamp.rate_scalar > 0.0
+    {
+        Some(nominal / timestamp.rate_scalar)
+    } else {
+        Some(nominal)
+    }
 }
 
 /// Maps a CoreVideo host timestamp using a paired clock sample.
@@ -193,6 +257,7 @@ fn subscribe(
     display_id: CGDirectDisplayID,
     frame_requests: DispatchRetained<DispatchSource>,
     signal: Arc<PlatformFrameSignal>,
+    deadline: Arc<Mutex<Option<FrameDeadline>>>,
 ) -> Result<SubscriberId> {
     debug_assert_main_thread();
 
@@ -235,6 +300,7 @@ fn subscribe(
             id: subscriber_id,
             frame_requests,
             signal,
+            deadline,
         });
         let link_to_start = if entry.running {
             None
@@ -255,6 +321,10 @@ fn subscribe(
                 entry.subscribers.retain(|subscriber| {
                     if subscriber.id == subscriber_id {
                         subscriber.signal.take();
+                        *subscriber
+                            .deadline
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = None;
                         false
                     } else {
                         true
@@ -363,6 +433,8 @@ pub struct WindowFrameSource {
     frame_requests: DispatchRetained<DispatchSource>,
     registration: Option<(CGDirectDisplayID, SubscriberId)>,
     signal: Arc<PlatformFrameSignal>,
+    latest_deadline: Arc<Mutex<Option<FrameDeadline>>>,
+    pacing: PresentQueuePacing,
 }
 
 impl WindowFrameSource {
@@ -385,15 +457,54 @@ impl WindowFrameSource {
             frame_requests,
             registration: None,
             signal: Arc::new(PlatformFrameSignal::new()),
+            latest_deadline: Arc::new(Mutex::new(None)),
+            pacing: PresentQueuePacing::default(),
         }
     }
 
     pub fn start(&mut self, display_id: CGDirectDisplayID) -> Result<()> {
         self.stop();
-        let subscriber_id =
-            subscribe(display_id, self.frame_requests.clone(), self.signal.clone())?;
+        let subscriber_id = subscribe(
+            display_id,
+            self.frame_requests.clone(),
+            self.signal.clone(),
+            self.latest_deadline.clone(),
+        )?;
         self.registration = Some((display_id, subscriber_id));
         Ok(())
+    }
+
+    /// Whether this tick should draw nothing so the present queue can drain,
+    /// leaving GPUI's frame request to the tick after it. Clears the skip.
+    pub fn take_skip_tick(&self) -> bool {
+        self.pacing.take_skip_tick()
+    }
+
+    /// Starts a tick using the latest deadline recorded by the display link.
+    pub fn begin_frame(&self) {
+        let deadline = self
+            .latest_deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.pacing.begin_frame(deadline);
+    }
+
+    /// Records that GPUI presented a frame during the current tick.
+    pub fn did_present(&self) {
+        self.pacing.did_present();
+    }
+
+    /// Reports when the frame this tick drew asked `nextDrawable` for a
+    /// drawable and when it got one, with the GPU time of the last drawn
+    /// frame that finished rendering, if any. Ignored if the tick didn't
+    /// present.
+    pub fn did_wait_for_drawable(
+        &self,
+        wait: Range<std::time::Instant>,
+        gpu_time: Option<Duration>,
+    ) {
+        self.pacing.did_wait_for_drawable(wait, gpu_time);
     }
 
     pub fn debug_state(&self) -> serde_json::Value {
@@ -413,6 +524,11 @@ impl WindowFrameSource {
             unsubscribe(display_id, subscriber_id);
         }
         self.signal.take();
+        self.pacing.stop();
+        *self
+            .latest_deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -708,5 +824,66 @@ mod tests {
             flags: sys::kCVTimeStampHostTimeValid,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn cv_timestamps_compute_frame_deadline_from_output_time() {
+        let now = std::time::Instant::now();
+        // Exact binary fractions at 1 GHz: 7.8125 ms refresh, 5.859375 ms remaining.
+        let current = timestamp(1_000_000_000);
+        let output = timestamp(1_007_812_500);
+        assert_eq!(
+            frame_deadline_from_cv_timestamps(
+                Some(&current),
+                Some(&output),
+                1_001_953_125,
+                1e9,
+                now,
+            ),
+            Some(FrameDeadline {
+                interval: Duration::from_nanos(7_812_500),
+                due: now + Duration::from_nanos(5_859_375),
+            }),
+        );
+    }
+
+    #[test]
+    fn cv_timestamps_fall_back_to_refresh_period_when_delta_is_missing() {
+        let now = std::time::Instant::now();
+        let current = sys::CVTimeStamp {
+            host_time: 1_000_000_000,
+            video_refresh_period: 1,
+            video_time_scale: 128,
+            flags: sys::kCVTimeStampHostTimeValid | sys::kCVTimeStampVideoRefreshPeriodValid,
+            ..Default::default()
+        };
+        let output = timestamp(1_000_000_000);
+        assert_eq!(
+            frame_deadline_from_cv_timestamps(
+                Some(&current),
+                Some(&output),
+                1_000_000_000,
+                1e9,
+                now,
+            ),
+            Some(FrameDeadline {
+                interval: Duration::from_nanos(7_812_500),
+                due: now,
+            }),
+        );
+        assert_eq!(
+            frame_deadline_from_cv_timestamps(None, None, 1_000_000_000, 1e9, now),
+            None,
+        );
+        assert_eq!(
+            frame_deadline_from_cv_timestamps(
+                Some(&current),
+                Some(&output),
+                1_000_000_000,
+                0.0,
+                now
+            ),
+            None,
+        );
     }
 }
