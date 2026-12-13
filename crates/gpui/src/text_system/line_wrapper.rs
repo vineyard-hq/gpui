@@ -931,6 +931,7 @@ mod tests {
                     fallbacks: None,
                     weight: FontWeight::default(),
                     style: FontStyle::Normal,
+                    optical_size: None,
                     letter_spacing: Default::default(),
                 },
                 ..Default::default()
