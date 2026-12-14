@@ -24,7 +24,7 @@ use windows_numerics::Vector2;
 use crate::*;
 use gpui::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct FontInfo {
     font_family_h: HSTRING,
     font_face: IDWriteFontFace3,
@@ -1364,6 +1364,18 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                             .text_system
                             .select_and_cache_font(context.components, &font)
                             .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
+                    };
+                    // Glyph IDs belong to the face that shaped the run. Retain that face for
+                    // rasterization and keep its COM identity alive while it is cached.
+                    let fonts = &mut context.text_system.fonts;
+                    let font_id = if fonts[font_id.0].font_face != *font_face {
+                        let mut instance = fonts[font_id.0].clone();
+                        instance.font_face = font_face.clone();
+                        let id = FontId(fonts.len());
+                        fonts.push(instance);
+                        id
+                    } else {
+                        font_id
                     };
                     context
                         .text_system
