@@ -434,7 +434,6 @@ impl CosmicTextSystemState {
                         fallbacks: None,
                         weight: gpui::FontWeight(f32::from(weight.0)),
                         style: gpui::FontStyle::Normal,
-                        optical_size: None,
                         letter_spacing: Default::default(),
                     };
                     let Some(&fb_id) = find_best_match(&wanted, &fb_ids, self)

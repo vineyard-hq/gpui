@@ -576,9 +576,6 @@ pub struct TextStyle {
     /// The font style, e.g. italic
     pub font_style: FontStyle,
 
-    /// Optical design in points, independent of any animation of the text size.
-    pub optical_size: Option<u16>,
-
     /// The space after each character, in ems, like CSS `letter-spacing`
     pub letter_spacing: LetterSpacing,
 
@@ -620,7 +617,6 @@ impl Default for TextStyle {
             line_height: phi(),
             font_weight: FontWeight::default(),
             font_style: FontStyle::default(),
-            optical_size: None,
             letter_spacing: LetterSpacing::default(),
             background_color: None,
             underline: None,
@@ -676,7 +672,6 @@ impl TextStyle {
             fallbacks: self.font_fallbacks.clone(),
             weight: self.font_weight,
             style: self.font_style,
-            optical_size: self.optical_size,
             letter_spacing: self.letter_spacing,
         }
     }
@@ -690,7 +685,14 @@ impl TextStyle {
     pub fn to_run(&self, len: usize) -> TextRun {
         TextRun {
             len,
-            font: self.font(),
+            font: Font {
+                family: self.font_family.clone(),
+                features: self.font_features.clone(),
+                fallbacks: self.font_fallbacks.clone(),
+                weight: self.font_weight,
+                style: self.font_style,
+                letter_spacing: self.letter_spacing,
+            },
             color: self.color,
             background_color: self.background_color,
             underline: self.underline,

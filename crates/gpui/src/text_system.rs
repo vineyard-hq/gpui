@@ -1193,9 +1193,6 @@ pub struct Font {
     /// The font style.
     pub style: FontStyle,
 
-    /// Fixed optical size in points. DirectWrite otherwise derives it from the logical text size.
-    pub optical_size: Option<u16>,
-
     /// The space added after each character.
     pub letter_spacing: LetterSpacing,
 }
@@ -1214,17 +1211,11 @@ pub fn font(family: impl Into<SharedString>) -> Font {
         weight: FontWeight::default(),
         style: FontStyle::default(),
         fallbacks: None,
-        optical_size: None,
         letter_spacing: LetterSpacing::default(),
     }
 }
 
 impl Font {
-    /// Whole points keep nearby logical sizes on the same optical design at every DPI.
-    pub fn optical_points(size: Pixels) -> u16 {
-        (size.as_f32() * 72. / 96.).round().max(1.) as u16
-    }
-
     /// Set this Font to be bold
     pub fn bold(mut self) -> Self {
         self.weight = FontWeight::BOLD;
