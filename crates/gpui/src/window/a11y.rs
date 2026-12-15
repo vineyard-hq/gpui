@@ -489,7 +489,7 @@ impl A11y {
     }
 
     /// Makes `active` the activation the platform reports, for tests that need a tree built.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_active_for_test(&self, active: bool) {
         self.active_flag.store(active, Ordering::SeqCst);
     }
@@ -637,7 +637,7 @@ impl A11yNodeBuilder {
     pub(crate) fn push(
         &mut self,
         id: NodeId,
-        node: accesskit::Node,
+        mut node: accesskit::Node,
         bounds: Option<Bounds<Pixels>>,
     ) -> bool {
         if !self.can_push(id) {
@@ -645,6 +645,7 @@ impl A11yNodeBuilder {
         }
 
         if let Some((parent, _)) = self.nodes_stack.last_mut() {
+            keep_live_to_itself(parent, &mut node);
             parent.push_child(id);
         }
         self.ids_stack.push(id);
@@ -657,12 +658,13 @@ impl A11yNodeBuilder {
     /// followed by a [`Self::pop`].
     ///
     /// Returns `true` if the node was successfully pushed.
-    pub(crate) fn push_leaf(&mut self, id: NodeId, node: accesskit::Node) -> bool {
+    pub(crate) fn push_leaf(&mut self, id: NodeId, mut node: accesskit::Node) -> bool {
         if !self.can_push(id) {
             return false;
         }
 
         if let Some((parent, _)) = self.nodes_stack.last_mut() {
+            keep_live_to_itself(parent, &mut node);
             parent.push_child(id);
         }
         self.all_nodes.push(BuiltNode {
@@ -873,6 +875,17 @@ impl A11yNodeBuilder {
     }
 }
 
+/// Gives `node`, a child of `parent`, a live setting of `Off` when it sets none of its own while
+/// `parent` sets one. AccessKit hands a live setting down to every descendant that sets none, and
+/// the adapters then raise a live region event for each descendant with a name or value, so a
+/// live region holding a labelled child would be announced twice. A live setting stays on the
+/// node it was set on. A descendant of a node marked `Off` this way is marked too.
+fn keep_live_to_itself(parent: &accesskit::Node, node: &mut accesskit::Node) {
+    if node.live().is_none() && parent.live().is_some() {
+        node.set_live(accesskit::Live::Off);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Import specific items rather than glob-importing `super`, which would pull
@@ -896,6 +909,54 @@ mod tests {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
         a11y.begin_frame();
         a11y
+    }
+
+    #[test]
+    fn live_setting_stays_on_the_node_it_is_set_on() {
+        let mut builder = new_builder();
+        let (outside, region, text, link, run, inside) = (
+            NodeId(1),
+            NodeId(2),
+            NodeId(3),
+            NodeId(4),
+            NodeId(5),
+            NodeId(6),
+        );
+        let labelled = |live: Option<accesskit::Live>| {
+            let mut node = accesskit::Node::new(Role::Label);
+            node.set_value("Saved to Mix");
+            if let Some(live) = live {
+                node.set_live(live);
+            }
+            node
+        };
+
+        assert!(builder.push(outside, test_node(), None));
+        assert!(builder.push(region, labelled(Some(accesskit::Live::Polite)), None));
+        assert!(builder.push(text, labelled(None), None));
+        assert!(builder.push_leaf(link, labelled(None)));
+        builder.pop(); // text
+        assert!(builder.push_leaf(run, labelled(Some(accesskit::Live::Assertive))));
+        builder.pop(); // region
+        assert!(builder.push_leaf(inside, labelled(None)));
+        builder.pop(); // outside
+        let update = builder.finalize();
+
+        let live = |id: NodeId| {
+            update
+                .nodes
+                .iter()
+                .find(|(node_id, _)| *node_id == id)
+                .and_then(|(_, node)| node.live())
+        };
+        assert_eq!(live(region), Some(accesskit::Live::Polite));
+        // a child and a grandchild would otherwise take the region's setting and be announced
+        assert_eq!(live(text), Some(accesskit::Live::Off));
+        assert_eq!(live(link), Some(accesskit::Live::Off));
+        // a setting of a node's own stays, and nodes outside the region are left alone
+        assert_eq!(live(run), Some(accesskit::Live::Assertive));
+        assert_eq!(live(outside), None);
+        assert_eq!(live(inside), None);
     }
 
     #[test]

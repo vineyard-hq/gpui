@@ -1461,24 +1461,30 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// interrupt. The element must also have an id and a
     /// [`role`][Self::role] so it produces an accessibility node.
     ///
-    /// Each platform's AccessKit adapter announces different text:
-    /// - macOS announces the node's value ([`aria_value`](Self::aria_value)),
-    ///   when the node appears with one and whenever it changes. A node with
-    ///   only a label is silent.
-    /// - Windows raises a UIA live region event when the node appears with a
-    ///   name and whenever the name changes, and screen readers read the name.
-    /// - Linux (AT-SPI) announces the name when the node appears with one and
-    ///   whenever it changes.
+    /// What the pinned AccessKit adapters expose and raise for a live node:
+    /// - macOS: the value is the node's `AXValue`, and its label its `AXTitle`.
+    ///   An announcement request carrying the value is queued when the node
+    ///   appears with a value and when its value or live setting changes. A
+    ///   change of value also posts a value changed notification. A node with
+    ///   only a label raises neither.
+    /// - Windows: the node's UIA `Name` is its label, or its value on a
+    ///   [`Role::Label`](accesskit::Role::Label), whose value is then not
+    ///   exposed as a value pattern; any other role with a value exposes one.
+    ///   `LiveRegionChanged` is raised when the node appears with a name and
+    ///   when its name or live setting changes.
+    /// - Linux (AT-SPI): the name follows the same rule as on Windows, and an
+    ///   announcement carrying the name is raised when the node appears with
+    ///   one and when the name changes.
     ///
-    /// The name is the [`aria_label`](Self::aria_label), except on a
-    /// [`Role::Label`](accesskit::Role::Label) node, whose name is its value
-    /// on every platform. So the one arrangement that is announced
-    /// everywhere, once, is a `Role::Label` with the text as its value and no
-    /// children of its own role, such as buttons. A node of another role
-    /// needs the text as both its label and its value, and Windows then also
-    /// exposes the value, so screen readers may read the text twice. Put
-    /// text that changes often but need not be announced, such as a count,
-    /// in the [`aria_description`](Self::aria_description).
+    /// So a `Role::Label` with the text as its value, and no label, raises an
+    /// event on all three. A description is exposed on all three but raises
+    /// nothing, which suits a count that changes often. How many times a
+    /// screen reader then speaks is up to the screen reader.
+    ///
+    /// AccessKit hands a node's live setting down to every descendant that
+    /// sets none, so each descendant with a name or value would raise events
+    /// of its own. GPUI stops that: a node below a live node that sets no live
+    /// setting of its own is given [`Off`](accesskit::Live::Off).
     fn aria_live(mut self, live: accesskit::Live) -> Self {
         self.interactivity().aria.live = Some(live);
         self
