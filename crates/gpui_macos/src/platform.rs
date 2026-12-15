@@ -926,7 +926,11 @@ impl Platform for MacPlatform {
 
                 // An open panel has no file type menu without an accessory
                 // view, so every filter's extensions are allowed together.
-                // A filter of every file leaves the panel unrestricted.
+                // A filter of every file leaves the panel unrestricted. The
+                // panel matches content types, and `typeWithFilenameExtension`
+                // gives a dynamic type for an extension the system does not
+                // know and nil only for one it cannot take at all; with no
+                // type left the panel stays unrestricted, as documented.
                 let listed = options.listed_filters().collect::<Vec<_>>();
                 if options.files
                     && !listed.is_empty()

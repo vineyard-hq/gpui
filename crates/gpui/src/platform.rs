@@ -3200,11 +3200,16 @@ pub struct PathPromptOptions {
     /// Ignored when [`directories`](Self::directories) is set on Windows and
     /// Linux, whose dialogs then pick only folders.
     ///
-    /// On Windows and Linux the dialog lists the filters in a file type menu
-    /// and opens on the first. A macOS open panel has no such menu: it lists
-    /// every file whose extension is in any of the filters together, and a
-    /// filter built with [`PathPromptFilter::any`] anywhere in the list leaves
-    /// it listing every file.
+    /// On Windows and Linux the dialog lists the filters in a file type menu,
+    /// opens on the first and matches files by their extension. A macOS open
+    /// panel has no such menu and matches by content type: each extension of
+    /// every filter becomes the type the system gives it (a dynamic type when
+    /// the system knows none), and the panel offers every file of any of those
+    /// types or a type that conforms to one. So `jpg` offers `photo.jpeg` too,
+    /// and `txt` offers other plain text such as source code. A filter built
+    /// with [`PathPromptFilter::any`] anywhere in the list, or a list from
+    /// which the system makes no type at all, leaves the panel offering every
+    /// file.
     ///
     /// A filter only narrows what the dialog shows. A user can often still
     /// pick another file, for example by typing its name, so check the picked
@@ -3234,6 +3239,10 @@ impl PathPromptOptions {
 ///   since the platforms read those characters differently.
 /// - A filter left with no extensions is dropped from the dialog rather than
 ///   listing every file. Use [`any`](Self::any) for a filter of every file.
+///
+/// macOS matches files by the content type of each extension rather than by
+/// the extension itself, as [`PathPromptOptions::filters`] describes, so the
+/// paths a dialog returns are always worth checking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathPromptFilter {
     /// The name shown for this kind of file, such as "Images".
