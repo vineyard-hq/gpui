@@ -1452,14 +1452,33 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     }
 
     /// Mark this element as a live region, so assistive technology announces
-    /// changes to its name or content without the user moving focus to it
-    /// (maps to AccessKit's `live`, `aria-live` on the web).
+    /// it when it appears and when it changes, without the user moving focus
+    /// to it (maps to AccessKit's `live`, `aria-live` on the web).
     ///
     /// Use [`Polite`](accesskit::Live::Polite) for status text such as a notification or a
     /// progress line, which waits until the user is idle, and
     /// [`Assertive`](accesskit::Live::Assertive) only for urgent messages such as errors, which
     /// interrupt. The element must also have an id and a
     /// [`role`][Self::role] so it produces an accessibility node.
+    ///
+    /// Each platform's AccessKit adapter announces different text:
+    /// - macOS announces the node's value ([`aria_value`](Self::aria_value)),
+    ///   when the node appears with one and whenever it changes. A node with
+    ///   only a label is silent.
+    /// - Windows raises a UIA live region event when the node appears with a
+    ///   name and whenever the name changes, and screen readers read the name.
+    /// - Linux (AT-SPI) announces the name when the node appears with one and
+    ///   whenever it changes.
+    ///
+    /// The name is the [`aria_label`](Self::aria_label), except on a
+    /// [`Role::Label`](accesskit::Role::Label) node, whose name is its value
+    /// on every platform. So the one arrangement that is announced
+    /// everywhere, once, is a `Role::Label` with the text as its value and no
+    /// children of its own role, such as buttons. A node of another role
+    /// needs the text as both its label and its value, and Windows then also
+    /// exposes the value, so screen readers may read the text twice. Put
+    /// text that changes often but need not be announced, such as a count,
+    /// in the [`aria_description`](Self::aria_description).
     fn aria_live(mut self, live: accesskit::Live) -> Self {
         self.interactivity().aria.live = Some(live);
         self
@@ -5785,14 +5804,27 @@ mod tests {
 
     #[test]
     fn test_aria_live_marks_a_live_region() {
-        let mut element = div()
-            .id("status")
-            .role(accesskit::Role::Status)
-            .aria_label("Playlist saved")
-            .aria_live(accesskit::Live::Polite);
-        let mut node = accesskit::Node::new(accesskit::Role::Status);
-        element.interactivity().write_a11y_info(&mut node);
+        // the arrangement every adapter announces: a label whose value is the text
+        let announced = |text: &str, live| {
+            let mut element = div()
+                .id("status")
+                .role(accesskit::Role::Label)
+                .aria_value(text.to_owned())
+                .aria_live(live);
+            let mut node = accesskit::Node::new(accesskit::Role::Label);
+            element.interactivity().write_a11y_info(&mut node);
+            node
+        };
+        let node = announced("Playlist saved", accesskit::Live::Polite);
         assert_eq!(node.live(), Some(accesskit::Live::Polite));
+        assert_eq!(node.value(), Some("Playlist saved"));
+        // no label, which Windows and AT-SPI would ignore on a label and VoiceOver would read
+        // a second time
+        assert_eq!(node.label(), None);
+
+        let changed = announced("Could not save the playlist", accesskit::Live::Assertive);
+        assert_eq!(changed.live(), Some(accesskit::Live::Assertive));
+        assert_ne!(changed.value(), node.value());
 
         let mut node = accesskit::Node::new(accesskit::Role::Status);
         Interactivity::default().write_a11y_info(&mut node);
