@@ -1139,6 +1139,8 @@ pub struct InteractiveTextState {
     mouse_down_index: Rc<Cell<Option<usize>>>,
     hovered_index: Rc<Cell<Option<usize>>>,
     active_tooltip: Rc<RefCell<Option<ActiveTooltip>>>,
+    /// A delayed tooltip needs the latest hitbox because its id changes on redraw.
+    tooltip_hitbox: Option<Rc<RefCell<Hitbox>>>,
     long_press_tooltip_active: Rc<Cell<bool>>,
 }
 
@@ -1275,7 +1277,7 @@ impl Element for InteractiveText {
         window.with_element_state::<InteractiveTextState, _>(
             global_id.unwrap(),
             |interactive_state, window| {
-                let interactive_state = interactive_state.unwrap_or_default();
+                let mut interactive_state = interactive_state.unwrap_or_default();
                 if let Some(click_listener) = self.click_listener.take() {
                     let mouse_position = window.mouse_position();
                     if let Ok(ix) = text_layout.index_for_position(mouse_position)
@@ -1408,10 +1410,13 @@ impl Element for InteractiveText {
                         }
                     });
 
-                    let check_is_covered = Rc::new({
-                        let hitbox = hitbox.clone();
-                        move |window: &Window| is_covered(&hitbox, window)
-                    });
+                    let latest = interactive_state
+                        .tooltip_hitbox
+                        .get_or_insert_with(|| Rc::new(RefCell::new(hitbox.clone())))
+                        .clone();
+                    *latest.borrow_mut() = hitbox.clone();
+                    let check_is_covered =
+                        Rc::new(move |window: &Window| is_covered(&latest.borrow(), window));
 
                     register_tooltip_mouse_handlers(
                         &active_tooltip,
