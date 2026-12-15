@@ -1636,21 +1636,21 @@ fn file_open_dialog(
     unsafe {
         folder_dialog.SetOptions(dialog_options)?;
 
-        if let Some(prompt) = options.prompt {
+        if let Some(prompt) = &options.prompt {
             let prompt: &str = &prompt;
             folder_dialog.SetOkButtonLabel(&HSTRING::from(prompt))?;
         }
 
-        if let Some(title) = options.title {
+        if let Some(title) = &options.title {
             let title: &str = &title;
             folder_dialog.SetTitle(&HSTRING::from(title))?;
         }
 
         // A folder picker has no file type box and refuses `SetFileTypes`.
-        if !options.directories && !options.filters.is_empty() {
+        let listed = options.listed_filters().collect::<Vec<_>>();
+        if !options.directories && !listed.is_empty() {
             // The specs point into these strings, which must outlive the call.
-            let names_and_specs = options
-                .filters
+            let names_and_specs = listed
                 .iter()
                 .map(|filter| {
                     (
@@ -1701,9 +1701,9 @@ fn filter_spec(filter: &PathPromptFilter) -> String {
     match filter.matches_any_file() {
         true => "*.*".to_owned(),
         false => filter
-            .extensions
+            .extensions()
             .iter()
-            .map(|extension| format!("*.{}", extension.trim_start_matches('.')))
+            .map(|extension| format!("*.{extension}"))
             .join(";"),
     }
 }
@@ -2124,8 +2124,8 @@ mod tests {
 
     #[test]
     fn filter_spec_joins_extensions_or_matches_every_file() {
-        let filter = gpui::PathPromptFilter::new("Playlists", ["m3u", ".m3u8"]);
-        assert_eq!(filter_spec(&filter), "*.m3u;*.m3u8");
+        let filter = gpui::PathPromptFilter::new("Playlists", ["m3u", ".m3u8", "*.pls", "*"]);
+        assert_eq!(filter_spec(&filter), "*.m3u;*.m3u8;*.pls");
         assert_eq!(
             filter_spec(&gpui::PathPromptFilter::any("All files")),
             "*.*"

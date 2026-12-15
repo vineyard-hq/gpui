@@ -847,7 +847,7 @@ impl Platform for LinuxPlatform {
                 // A folder chooser lists no files, so it takes no filters.
                 let filters = match options.directories {
                     true => Vec::new(),
-                    false => options.filters.iter().map(portal_filter).collect(),
+                    false => options.listed_filters().map(portal_filter).collect(),
                 };
                 let current_filter = filters.first().cloned();
 
@@ -1766,35 +1766,38 @@ fn release_on_drop(request: Request<()>, executor: BackgroundExecutor) -> Activi
 }
 
 /// The file chooser portal's filter for `filter`. Portal globs match case,
-/// so each extension becomes a pattern that matches it in either case.
+/// so each extension becomes a pattern that matches its ASCII letters in
+/// either case.
 #[cfg(any(feature = "wayland", feature = "x11"))]
 fn portal_filter(filter: &gpui::PathPromptFilter) -> ashpd::desktop::file_chooser::FileFilter {
     let portal = ashpd::desktop::file_chooser::FileFilter::new(filter.name.as_str());
     if filter.matches_any_file() {
         return portal.glob("*");
     }
-    filter.extensions.iter().fold(portal, |portal, extension| {
-        portal.glob(&extension_glob(extension))
-    })
+    filter
+        .extensions()
+        .iter()
+        .fold(portal, |portal, extension| {
+            portal.glob(&extension_glob(extension))
+        })
 }
 
-/// A glob such as `*.[mM][pP]3` that matches `extension` in any case.
+/// A glob such as `*.[mM][pP]3` that matches `extension` with its ASCII
+/// letters in either case and every other character as given.
+/// `PathPromptFilter` has already dropped any extension holding a glob
+/// character, so none needs escaping.
 #[cfg(any(feature = "wayland", feature = "x11", test))]
 fn extension_glob(extension: &str) -> String {
     let mut glob = String::from("*.");
-    for character in extension.trim_start_matches('.').chars() {
-        let (lower, upper) = (
-            character.to_lowercase().collect::<String>(),
-            character.to_uppercase().collect::<String>(),
-        );
-        match lower == upper {
-            true => glob.push(character),
-            false => {
+    for character in extension.chars() {
+        match character.is_ascii_alphabetic() {
+            true => {
                 glob.push('[');
-                glob.push_str(&lower);
-                glob.push_str(&upper);
+                glob.push(character.to_ascii_lowercase());
+                glob.push(character.to_ascii_uppercase());
                 glob.push(']');
             }
+            false => glob.push(character),
         }
     }
     glob
@@ -1824,7 +1827,19 @@ mod tests {
     #[test]
     fn extension_glob_matches_either_case() {
         assert_eq!(extension_glob("m3u8"), "*.[mM]3[uU]8");
-        assert_eq!(extension_glob(".csv"), "*.[cC][sS][vV]");
+        assert_eq!(extension_glob("CSV"), "*.[cC][sS][vV]");
+        // only ASCII letters are expanded, so a letter whose case changes its length stays as is
+        assert_eq!(extension_glob("ß"), "*.ß");
+        assert_eq!(extension_glob("é1"), "*.é1");
+        let filter = gpui::PathPromptFilter::new("Playlists", [".m3u", "*", "*.pls"]);
+        assert_eq!(
+            filter
+                .extensions()
+                .iter()
+                .map(|extension| extension_glob(extension))
+                .collect::<Vec<_>>(),
+            ["*.[mM]3[uU]", "*.[pP][lL][sS]"]
+        );
     }
 
     #[test]

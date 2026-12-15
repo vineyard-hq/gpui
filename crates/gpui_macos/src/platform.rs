@@ -912,13 +912,13 @@ impl Platform for MacPlatform {
                     }
                 });
 
-                if let Some(prompt) = options.prompt {
+                if let Some(prompt) = &options.prompt {
                     panel.setPrompt(Some(&NSString::from_str(prompt.as_str())));
                 }
 
                 // An open panel has no title bar on current macOS, so the
                 // title is shown as the panel's message, above its file list.
-                if let Some(title) = options.title {
+                if let Some(title) = &options.title {
                     let title = NSString::from_str(title.as_str());
                     panel.setTitle(Some(&title));
                     panel.setMessage(Some(&title));
@@ -927,21 +927,16 @@ impl Platform for MacPlatform {
                 // An open panel has no file type menu without an accessory
                 // view, so every filter's extensions are allowed together.
                 // A filter of every file leaves the panel unrestricted.
+                let listed = options.listed_filters().collect::<Vec<_>>();
                 if options.files
-                    && !options.filters.is_empty()
-                    && !options
-                        .filters
-                        .iter()
-                        .any(|filter| filter.matches_any_file())
+                    && !listed.is_empty()
+                    && !listed.iter().any(|filter| filter.matches_any_file())
                 {
-                    let content_types = options
-                        .filters
+                    let content_types = listed
                         .iter()
-                        .flat_map(|filter| filter.extensions.iter())
+                        .flat_map(|filter| filter.extensions())
                         .filter_map(|extension| {
-                            UTType::typeWithFilenameExtension(&NSString::from_str(
-                                extension.trim_start_matches('.'),
-                            ))
+                            UTType::typeWithFilenameExtension(&NSString::from_str(extension))
                         })
                         .collect::<Vec<_>>();
                     if !content_types.is_empty() {
