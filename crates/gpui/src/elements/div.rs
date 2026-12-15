@@ -1451,6 +1451,20 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Mark this element as a live region, so assistive technology announces
+    /// changes to its name or content without the user moving focus to it
+    /// (maps to AccessKit's `live`, `aria-live` on the web).
+    ///
+    /// Use [`Polite`](accesskit::Live::Polite) for status text such as a notification or a
+    /// progress line, which waits until the user is idle, and
+    /// [`Assertive`](accesskit::Live::Assertive) only for urgent messages such as errors, which
+    /// interrupt. The element must also have an id and a
+    /// [`role`][Self::role] so it produces an accessibility node.
+    fn aria_live(mut self, live: accesskit::Live) -> Self {
+        self.interactivity().aria.live = Some(live);
+        self
+    }
+
     /// Set the toggled state for this element.
     fn aria_toggled(mut self, toggled: accesskit::Toggled) -> Self {
         self.interactivity().aria.toggled = Some(toggled);
@@ -2208,6 +2222,7 @@ pub(crate) struct AriaProperties {
     pub(crate) selected: Option<bool>,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
+    pub(crate) live: Option<accesskit::Live>,
     pub(crate) numeric_value: Option<f64>,
     pub(crate) min_numeric_value: Option<f64>,
     pub(crate) max_numeric_value: Option<f64>,
@@ -3743,6 +3758,9 @@ impl Interactivity {
         }
         if let Some(toggled) = self.aria.toggled {
             node.set_toggled(toggled);
+        }
+        if let Some(live) = self.aria.live {
+            node.set_live(live);
         }
         if let Some(value) = self.aria.numeric_value {
             node.set_numeric_value(value);
@@ -5763,6 +5781,22 @@ mod tests {
         assert_eq!(node.min_numeric_value(), Some(6.0));
         assert_eq!(node.max_numeric_value(), Some(72.0));
         assert_eq!(node.numeric_value_step(), Some(1.0));
+    }
+
+    #[test]
+    fn test_aria_live_marks_a_live_region() {
+        let mut element = div()
+            .id("status")
+            .role(accesskit::Role::Status)
+            .aria_label("Playlist saved")
+            .aria_live(accesskit::Live::Polite);
+        let mut node = accesskit::Node::new(accesskit::Role::Status);
+        element.interactivity().write_a11y_info(&mut node);
+        assert_eq!(node.live(), Some(accesskit::Live::Polite));
+
+        let mut node = accesskit::Node::new(accesskit::Role::Status);
+        Interactivity::default().write_a11y_info(&mut node);
+        assert_eq!(node.live(), None);
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the
