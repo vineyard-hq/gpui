@@ -5753,6 +5753,61 @@ mod tests {
     }
 
     #[test]
+    fn pending_text_tooltip_checks_the_latest_frame() {
+        struct TextOwner {
+            covered: bool,
+            built: Rc<Cell<usize>>,
+        }
+
+        impl Render for TextOwner {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let built = self.built.clone();
+                let text =
+                    crate::InteractiveText::new("text", crate::StyledText::new("hover here"))
+                        .tooltip(move |_, _, cx| {
+                            built.set(built.get() + 1);
+                            Some(cx.new(|_| TestTooltipView).into())
+                        });
+                div().size_full().child(text).when(self.covered, |parent| {
+                    parent.child(div().absolute().inset_0().occlude())
+                })
+            }
+        }
+
+        for covered in [false, true] {
+            let mut app = TestAppContext::single();
+            let built = Rc::new(Cell::new(0));
+            let window = app.add_window({
+                let built = built.clone();
+                move |_, _| TextOwner {
+                    covered: false,
+                    built,
+                }
+            });
+            app.update_window(window.into(), |root, window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(5.), px(5.)),
+                        modifiers: Default::default(),
+                        pressed_button: None,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                root.downcast::<TextOwner>()
+                    .unwrap()
+                    .update(cx, |owner, _| owner.covered = covered);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            app.dispatcher.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            app.run_until_parked();
+            assert_eq!(built.get(), usize::from(!covered), "covered: {covered}");
+        }
+    }
+
+    #[test]
     fn pending_tooltip_does_not_show_once_something_covers_its_target() {
         let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
