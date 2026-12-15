@@ -1300,7 +1300,7 @@ impl AnyWindowHandle {
 #[cfg(test)]
 mod tests {
     use crate::{
-        PathPromptOptions, SystemNotification, SystemNotificationAction,
+        PathPromptFilter, PathPromptOptions, SystemNotification, SystemNotificationAction,
         SystemNotificationResponse, TestAppContext,
     };
     use std::cell::RefCell;
@@ -1525,6 +1525,8 @@ mod tests {
                 directories: true,
                 multiple: true,
                 prompt: None,
+                title: Some("Choose folders".into()),
+                filters: vec![PathPromptFilter::new("Images", ["png", "jpg"])],
             })
         });
         assert!(cx.did_prompt_for_paths());
@@ -1534,6 +1536,11 @@ mod tests {
             let selected = selected.clone();
             move |options| {
                 assert!(options.multiple);
+                assert_eq!(options.title.as_deref(), Some("Choose folders"));
+                assert_eq!(
+                    options.filters,
+                    [PathPromptFilter::new("Images", ["png", "jpg"])]
+                );
                 Some(selected)
             }
         });
@@ -1548,9 +1555,7 @@ mod tests {
         let receiver = cx.update(|cx| {
             cx.prompt_for_paths(PathPromptOptions {
                 files: true,
-                directories: false,
-                multiple: false,
-                prompt: None,
+                ..Default::default()
             })
         });
 

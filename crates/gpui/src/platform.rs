@@ -3181,7 +3181,7 @@ pub enum TextRenderingMode {
 }
 
 /// The options that can be configured for a file dialog prompt
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PathPromptOptions {
     /// Should the prompt allow files to be selected?
     pub files: bool,
@@ -3189,8 +3189,56 @@ pub struct PathPromptOptions {
     pub directories: bool,
     /// Should the prompt allow multiple files to be selected?
     pub multiple: bool,
-    /// The prompt to show to a user when selecting a path
+    /// The prompt to show to a user when selecting a path. Platforms show it
+    /// as the label of the button that confirms the selection.
     pub prompt: Option<SharedString>,
+    /// The title of the dialog. When `None`, the platform's own title is kept
+    /// (such as "Open" on Windows).
+    pub title: Option<SharedString>,
+    /// The kinds of file the dialog offers, in the order they are listed. The
+    /// first one is selected when the dialog opens. When empty, every file is
+    /// listed. A filter only narrows what the dialog shows, and a user can
+    /// often still pick another file, so check the picked paths as well.
+    /// Ignored when only directories can be selected.
+    pub filters: Vec<PathPromptFilter>,
+}
+
+/// One kind of file a file dialog prompt offers, such as "Images" with
+/// `png` and `jpg`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathPromptFilter {
+    /// The name shown for this kind of file, such as "Images".
+    pub name: SharedString,
+    /// The file extensions this kind covers, without a leading dot, such as
+    /// `png`. They match regardless of case. An empty list matches every file.
+    pub extensions: Vec<SharedString>,
+}
+
+impl PathPromptFilter {
+    /// A filter named `name` that lists the files with one of `extensions`,
+    /// given without a leading dot.
+    pub fn new(
+        name: impl Into<SharedString>,
+        extensions: impl IntoIterator<Item = impl Into<SharedString>>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            extensions: extensions.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// A filter named `name` that lists every file.
+    pub fn any(name: impl Into<SharedString>) -> Self {
+        Self {
+            name: name.into(),
+            extensions: Vec::new(),
+        }
+    }
+
+    /// Whether this filter lists every file.
+    pub fn matches_any_file(&self) -> bool {
+        self.extensions.is_empty()
+    }
 }
 
 /// What kind of prompt styling to show
