@@ -187,6 +187,10 @@ fn node_to_json(
 
     let mut map = serde_json::Map::new();
     map.insert("accesskit_id".into(), json!(id.0.to_string()));
+    // the rectangle in device pixels that screen readers point into, as left, top, right, bottom
+    if let Some(rect) = node.bounds() {
+        map.insert("bounds".into(), json!([rect.x0, rect.y0, rect.x1, rect.y1]));
+    }
 
     let children: Vec<String> = node
         .children()
