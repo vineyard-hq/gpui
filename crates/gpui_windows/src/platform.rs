@@ -1636,9 +1636,39 @@ fn file_open_dialog(
     unsafe {
         folder_dialog.SetOptions(dialog_options)?;
 
-        if let Some(prompt) = options.prompt {
+        if let Some(prompt) = &options.prompt {
             let prompt: &str = &prompt;
             folder_dialog.SetOkButtonLabel(&HSTRING::from(prompt))?;
+        }
+
+        if let Some(title) = &options.title {
+            let title: &str = &title;
+            folder_dialog.SetTitle(&HSTRING::from(title))?;
+        }
+
+        // A folder picker has no file type box and refuses `SetFileTypes`.
+        let listed = options.listed_filters().collect::<Vec<_>>();
+        if !options.directories && !listed.is_empty() {
+            // The specs point into these strings, which must outlive the call.
+            let names_and_specs = listed
+                .iter()
+                .map(|filter| {
+                    (
+                        HSTRING::from(filter.name.as_str()),
+                        HSTRING::from(filter_spec(filter)),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let specs = names_and_specs
+                .iter()
+                .map(|(name, spec)| Common::COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(name.as_ptr()),
+                    pszSpec: PCWSTR(spec.as_ptr()),
+                })
+                .collect::<Vec<_>>();
+            folder_dialog.SetFileTypes(&specs)?;
+            // The index is one-based: open on the first filter.
+            folder_dialog.SetFileTypeIndex(1)?;
         }
 
         if let Err(error) = folder_dialog.Show(window) {
@@ -1663,6 +1693,19 @@ fn file_open_dialog(
     }
 
     Ok(Some(paths))
+}
+
+/// The pattern the common item dialog matches for `filter`, such as
+/// `*.png;*.jpg`, or `*.*` for a filter of every file.
+fn filter_spec(filter: &PathPromptFilter) -> String {
+    match filter.matches_any_file() {
+        true => "*.*".to_owned(),
+        false => filter
+            .extensions()
+            .iter()
+            .map(|extension| format!("*.{extension}"))
+            .join(";"),
+    }
 }
 
 fn file_save_dialog(
@@ -1965,7 +2008,7 @@ mod tests {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{encode_restart_arguments, username_and_password};
+    use super::{encode_restart_arguments, filter_spec, username_and_password};
 
     #[test]
     fn test_read_credential_with_username() {
@@ -2076,6 +2119,16 @@ mod tests {
                 "a\nb\nc\rd".to_string(),
                 vec![6],
             )),
+        );
+    }
+
+    #[test]
+    fn filter_spec_joins_extensions_or_matches_every_file() {
+        let filter = gpui::PathPromptFilter::new("Playlists", ["m3u", ".m3u8", "*.pls", "*"]);
+        assert_eq!(filter_spec(&filter), "*.m3u;*.m3u8;*.pls");
+        assert_eq!(
+            filter_spec(&gpui::PathPromptFilter::any("All files")),
+            "*.*"
         );
     }
 }

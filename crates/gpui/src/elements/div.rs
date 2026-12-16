@@ -1451,6 +1451,45 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Mark this element as a live region, so assistive technology announces
+    /// it when it appears and when it changes, without the user moving focus
+    /// to it (maps to AccessKit's `live`, `aria-live` on the web).
+    ///
+    /// Use [`Polite`](accesskit::Live::Polite) for status text such as a notification or a
+    /// progress line, which waits until the user is idle, and
+    /// [`Assertive`](accesskit::Live::Assertive) only for urgent messages such as errors, which
+    /// interrupt. The element must also have an id and a
+    /// [`role`][Self::role] so it produces an accessibility node.
+    ///
+    /// What the pinned AccessKit adapters expose and raise for a live node:
+    /// - macOS: the value is the node's `AXValue`, and its label its `AXTitle`.
+    ///   An announcement request carrying the value is queued when the node
+    ///   appears with a value and when its value or live setting changes. A
+    ///   change of value also posts a value changed notification. A node with
+    ///   only a label raises neither.
+    /// - Windows: the node's UIA `Name` is its label, or its value on a
+    ///   [`Role::Label`](accesskit::Role::Label), whose value is then not
+    ///   exposed as a value pattern; any other role with a value exposes one.
+    ///   `LiveRegionChanged` is raised when the node appears with a name and
+    ///   when its name or live setting changes.
+    /// - Linux (AT-SPI): the name follows the same rule as on Windows, and an
+    ///   announcement carrying the name is raised when the node appears with
+    ///   one and when the name changes.
+    ///
+    /// So a `Role::Label` with the text as its value, and no label, raises an
+    /// event on all three. A description is exposed on all three but raises
+    /// nothing, which suits a count that changes often. How many times a
+    /// screen reader then speaks is up to the screen reader.
+    ///
+    /// AccessKit hands a node's live setting down to every descendant that
+    /// sets none, so each descendant with a name or value would raise events
+    /// of its own. GPUI stops that: a node below a live node that sets no live
+    /// setting of its own is given [`Off`](accesskit::Live::Off).
+    fn aria_live(mut self, live: accesskit::Live) -> Self {
+        self.interactivity().aria.live = Some(live);
+        self
+    }
+
     /// Set the toggled state for this element.
     fn aria_toggled(mut self, toggled: accesskit::Toggled) -> Self {
         self.interactivity().aria.toggled = Some(toggled);
@@ -2208,6 +2247,7 @@ pub(crate) struct AriaProperties {
     pub(crate) selected: Option<bool>,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
+    pub(crate) live: Option<accesskit::Live>,
     pub(crate) numeric_value: Option<f64>,
     pub(crate) min_numeric_value: Option<f64>,
     pub(crate) max_numeric_value: Option<f64>,
@@ -3743,6 +3783,9 @@ impl Interactivity {
         }
         if let Some(toggled) = self.aria.toggled {
             node.set_toggled(toggled);
+        }
+        if let Some(live) = self.aria.live {
+            node.set_live(live);
         }
         if let Some(value) = self.aria.numeric_value {
             node.set_numeric_value(value);
@@ -5763,6 +5806,35 @@ mod tests {
         assert_eq!(node.min_numeric_value(), Some(6.0));
         assert_eq!(node.max_numeric_value(), Some(72.0));
         assert_eq!(node.numeric_value_step(), Some(1.0));
+    }
+
+    #[test]
+    fn test_aria_live_marks_a_live_region() {
+        // the arrangement every adapter announces: a label whose value is the text
+        let announced = |text: &str, live| {
+            let mut element = div()
+                .id("status")
+                .role(accesskit::Role::Label)
+                .aria_value(text.to_owned())
+                .aria_live(live);
+            let mut node = accesskit::Node::new(accesskit::Role::Label);
+            element.interactivity().write_a11y_info(&mut node);
+            node
+        };
+        let node = announced("Playlist saved", accesskit::Live::Polite);
+        assert_eq!(node.live(), Some(accesskit::Live::Polite));
+        assert_eq!(node.value(), Some("Playlist saved"));
+        // no label, which Windows and AT-SPI would ignore on a label and VoiceOver would read
+        // a second time
+        assert_eq!(node.label(), None);
+
+        let changed = announced("Could not save the playlist", accesskit::Live::Assertive);
+        assert_eq!(changed.live(), Some(accesskit::Live::Assertive));
+        assert_ne!(changed.value(), node.value());
+
+        let mut node = accesskit::Node::new(accesskit::Role::Status);
+        Interactivity::default().write_a11y_info(&mut node);
+        assert_eq!(node.live(), None);
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the

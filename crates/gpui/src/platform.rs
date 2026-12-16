@@ -3181,7 +3181,7 @@ pub enum TextRenderingMode {
 }
 
 /// The options that can be configured for a file dialog prompt
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PathPromptOptions {
     /// Should the prompt allow files to be selected?
     pub files: bool,
@@ -3189,8 +3189,129 @@ pub struct PathPromptOptions {
     pub directories: bool,
     /// Should the prompt allow multiple files to be selected?
     pub multiple: bool,
-    /// The prompt to show to a user when selecting a path
+    /// The prompt to show to a user when selecting a path. Platforms show it
+    /// as the label of the button that confirms the selection.
     pub prompt: Option<SharedString>,
+    /// The title of the dialog. When `None`, the platform's own title is kept
+    /// (such as "Open" on Windows).
+    pub title: Option<SharedString>,
+    /// The kinds of file the dialog offers, in order. When empty, or when every
+    /// filter has been dropped (see [`PathPromptFilter`]), every file is listed.
+    /// Ignored when [`directories`](Self::directories) is set on Windows and
+    /// Linux, whose dialogs then pick only folders.
+    ///
+    /// On Windows and Linux the dialog lists the filters in a file type menu,
+    /// opens on the first and matches files by their extension. A macOS open
+    /// panel has no such menu and matches by content type: each extension of
+    /// every filter becomes the type the system gives it (a dynamic type when
+    /// the system knows none), and the panel offers every file of any of those
+    /// types or a type that conforms to one. So `jpg` offers `photo.jpeg` too,
+    /// and `txt` offers other plain text such as source code. A filter built
+    /// with [`PathPromptFilter::any`] anywhere in the list, or a list from
+    /// which the system makes no type at all, leaves the panel offering every
+    /// file.
+    ///
+    /// A filter only narrows what the dialog shows. A user can often still
+    /// pick another file, for example by typing its name, so check the picked
+    /// paths as well.
+    pub filters: Vec<PathPromptFilter>,
+}
+
+impl PathPromptOptions {
+    /// The filters a dialog lists, in order: every one that still names a kind
+    /// of file, leaving out a filter whose extensions were all dropped.
+    pub fn listed_filters(&self) -> impl Iterator<Item = &PathPromptFilter> {
+        self.filters.iter().filter(|filter| filter.is_listed())
+    }
+}
+
+/// One kind of file a file dialog prompt offers, such as "Images" with
+/// `png` and `jpg`.
+///
+/// Every platform reads its extensions the same way, as [`new`](Self::new)
+/// keeps them:
+/// - An extension is given without a dot, such as `png`. A leading `.` or
+///   `*.` is stripped, so `.png` and `*.png` are `png` too.
+/// - ASCII letters match in either case, so `m3u` lists `LIST.M3U`. Every
+///   other character matches as given (Windows may fold its case as well).
+/// - An extension left empty, or holding a glob character (`*`, `?`, `[`,
+///   `]`), a backslash, a slash, a `;` or a control character, is dropped,
+///   since the platforms read those characters differently.
+/// - A filter left with no extensions is dropped from the dialog rather than
+///   listing every file. Use [`any`](Self::any) for a filter of every file.
+///
+/// macOS matches files by the content type of each extension rather than by
+/// the extension itself, as [`PathPromptOptions::filters`] describes, so the
+/// paths a dialog returns are always worth checking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathPromptFilter {
+    /// The name shown for this kind of file, such as "Images".
+    pub name: SharedString,
+    extensions: Vec<SharedString>,
+    any: bool,
+}
+
+impl PathPromptFilter {
+    /// A filter named `name` that lists the files with one of `extensions`,
+    /// read as the type describes.
+    pub fn new(
+        name: impl Into<SharedString>,
+        extensions: impl IntoIterator<Item = impl Into<SharedString>>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            extensions: extensions
+                .into_iter()
+                .filter_map(|extension| Self::extension(extension.into()))
+                .collect(),
+            any: false,
+        }
+    }
+
+    /// A filter named `name` that lists every file.
+    pub fn any(name: impl Into<SharedString>) -> Self {
+        Self {
+            name: name.into(),
+            extensions: Vec::new(),
+            any: true,
+        }
+    }
+
+    /// The extensions this filter lists, without a leading dot, each one
+    /// usable as is on every platform. Empty for a filter of every file.
+    pub fn extensions(&self) -> &[SharedString] {
+        &self.extensions
+    }
+
+    /// Whether this filter lists every file.
+    pub fn matches_any_file(&self) -> bool {
+        self.any
+    }
+
+    /// Whether a dialog lists this filter: one of every file, or one left
+    /// with an extension to match.
+    pub fn is_listed(&self) -> bool {
+        self.any || !self.extensions.is_empty()
+    }
+
+    /// `extension` as every platform reads it, or `None` when it has to be
+    /// dropped.
+    fn extension(extension: SharedString) -> Option<SharedString> {
+        let bare = extension
+            .strip_prefix("*.")
+            .or_else(|| extension.strip_prefix('.'))
+            .unwrap_or(&extension);
+        let unusable = |character: char| {
+            matches!(character, '*' | '?' | '[' | ']' | '\\' | '/' | ';') || character.is_control()
+        };
+        if bare.is_empty() || bare.contains(unusable) {
+            return None;
+        }
+        match bare.len() == extension.len() {
+            true => Some(extension),
+            false => Some(SharedString::from(bare.to_owned())),
+        }
+    }
 }
 
 /// What kind of prompt styling to show
@@ -4164,6 +4285,32 @@ mod frame_signal_tests {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn test_path_prompt_filter_reads_extensions_one_way() {
+        let filter = PathPromptFilter::new("Playlists", ["m3u", ".m3u8", "*.pls", "", ".", "*."]);
+        assert_eq!(filter.extensions(), ["m3u", "m3u8", "pls"]);
+        assert!(!filter.matches_any_file());
+        assert!(filter.is_listed());
+
+        let globbed = PathPromptFilter::new("Globs", ["*", "*.*", "m?u", "[ab]", "a;b", "a/b"]);
+        assert!(globbed.extensions().is_empty());
+        assert!(!globbed.matches_any_file());
+        assert!(!globbed.is_listed());
+
+        let any = PathPromptFilter::any("All files");
+        assert!(any.extensions().is_empty() && any.matches_any_file() && any.is_listed());
+
+        let options = PathPromptOptions {
+            files: true,
+            filters: vec![globbed, filter.clone(), any.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            options.listed_filters().cloned().collect::<Vec<_>>(),
+            [filter, any]
+        );
+    }
 
     #[test]
     fn test_refresh_interval_from_hz() {

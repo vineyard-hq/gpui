@@ -489,7 +489,7 @@ impl A11y {
     }
 
     /// Makes `active` the activation the platform reports, for tests that need a tree built.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_active_for_test(&self, active: bool) {
         self.active_flag.store(active, Ordering::SeqCst);
     }
@@ -811,11 +811,7 @@ impl A11yNodeBuilder {
             _ => self.focus.unwrap_or(ROOT_NODE_ID),
         };
 
-        let nodes = self
-            .all_nodes
-            .iter()
-            .map(|built| (built.id, built.node.clone()))
-            .collect();
+        let nodes = live_settings_kept_to_their_nodes(&self.all_nodes);
         let update = TreeUpdate {
             nodes,
             tree: Some(accesskit::Tree::new(ROOT_NODE_ID)),
@@ -873,11 +869,51 @@ impl A11yNodeBuilder {
     }
 }
 
+/// The nodes of a frame for the adapter, with a live setting kept to the node that set it.
+/// AccessKit hands a live setting down to every descendant that sets none, and the adapters then
+/// raise a live region event for each descendant with a name or value, so a live region holding a
+/// labelled child would be announced twice. Every node without a setting of its own inside a live
+/// region gets `Off`, a setting a node made itself is kept, so a live region nested in another
+/// still announces, and nodes outside any live region stay unset.
+///
+/// `built` keeps what the elements wrote, which a cached view replays, so a node whose region
+/// started or stopped being live since its view was cached is treated as a fresh one would be.
+/// A node finishes after everything inside it, so walking the frame backwards meets every parent
+/// before its children, and one pass decides each node.
+fn live_settings_kept_to_their_nodes(built: &[BuiltNode]) -> Vec<(NodeId, accesskit::Node)> {
+    // whether the parent that lists a node holds it inside a live region
+    let mut inside = FxHashMap::<NodeId, bool>::default();
+    let mut nodes: Vec<(NodeId, accesskit::Node)> = built
+        .iter()
+        .rev()
+        .map(|built| {
+            let mut node = built.node.clone();
+            let in_region = inside.get(&built.id).copied().unwrap_or(false);
+            let holds = match node.live() {
+                Some(accesskit::Live::Off) => false,
+                Some(_) => true,
+                None => {
+                    if in_region {
+                        node.set_live(accesskit::Live::Off);
+                    }
+                    in_region
+                }
+            };
+            for child in node.children() {
+                inside.insert(*child, holds);
+            }
+            (built.id, node)
+        })
+        .collect();
+    nodes.reverse();
+    nodes
+}
+
 #[cfg(test)]
 mod tests {
     // Import specific items rather than glob-importing `super`, which would pull
     // in gpui's own `test` attribute macro and shadow the standard one.
-    use super::{A11y, A11yNodeBuilder, ROOT_NODE_ID};
+    use super::{A11y, A11yFrame, A11yNodeBuilder, ROOT_NODE_ID, debug::FrameDebugInfo};
     use crate::FocusId;
     use accesskit::{NodeId, Role};
     use std::sync::{Arc, atomic::AtomicBool};
@@ -896,6 +932,154 @@ mod tests {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
         a11y.begin_frame();
         a11y
+    }
+
+    #[test]
+    fn live_setting_stays_on_the_node_it_is_set_on() {
+        let mut builder = new_builder();
+        let (outside, region, text, link, run, inside) = (
+            NodeId(1),
+            NodeId(2),
+            NodeId(3),
+            NodeId(4),
+            NodeId(5),
+            NodeId(6),
+        );
+        let labelled = |live: Option<accesskit::Live>| {
+            let mut node = accesskit::Node::new(Role::Label);
+            node.set_value("Saved to Mix");
+            if let Some(live) = live {
+                node.set_live(live);
+            }
+            node
+        };
+
+        assert!(builder.push(outside, test_node(), None));
+        assert!(builder.push(region, labelled(Some(accesskit::Live::Polite)), None));
+        assert!(builder.push(text, labelled(None), None));
+        assert!(builder.push_leaf(link, labelled(None)));
+        builder.pop(); // text
+        assert!(builder.push_leaf(run, labelled(Some(accesskit::Live::Assertive))));
+        builder.pop(); // region
+        assert!(builder.push_leaf(inside, labelled(None)));
+        builder.pop(); // outside
+        let update = builder.finalize();
+
+        let live = |id: NodeId| {
+            update
+                .nodes
+                .iter()
+                .find(|(node_id, _)| *node_id == id)
+                .and_then(|(_, node)| node.live())
+        };
+        assert_eq!(live(region), Some(accesskit::Live::Polite));
+        // a child and a grandchild would otherwise take the region's setting and be announced
+        assert_eq!(live(text), Some(accesskit::Live::Off));
+        assert_eq!(live(link), Some(accesskit::Live::Off));
+        // a setting of a node's own stays, and nodes outside the region are left alone
+        assert_eq!(live(run), Some(accesskit::Live::Assertive));
+        assert_eq!(live(outside), None);
+        assert_eq!(live(inside), None);
+    }
+
+    /// One frame of a parent that is live or not, holding a cached view of two labels: a plain
+    /// one and one that is a live region of its own. The view renders when `cached` is `None`
+    /// and replays from it otherwise. Returns the update and the run the view's nodes took.
+    fn frame_with_cached_view(
+        a11y: &mut A11y,
+        parent_live: Option<accesskit::Live>,
+        cached: Option<(&A11yFrame, std::ops::Range<usize>)>,
+        next: &mut A11yFrame,
+    ) -> (accesskit::TreeUpdate, std::ops::Range<usize>) {
+        let (parent, plain, nested) = (NodeId(10), NodeId(11), NodeId(12));
+        let labelled = |live: Option<accesskit::Live>| {
+            let mut node = accesskit::Node::new(Role::Label);
+            node.set_value("Saved to Mix");
+            if let Some(live) = live {
+                node.set_live(live);
+            }
+            node
+        };
+        a11y.begin_frame();
+        let mut region = test_node();
+        if let Some(live) = parent_live {
+            region.set_live(live);
+        }
+        assert!(a11y.nodes.push(parent, region, None));
+        let start = a11y.node_index();
+        match cached {
+            Some((rendered, run)) => a11y.replay(rendered, run, 0..0, None),
+            None => {
+                assert!(a11y.nodes.push_leaf(plain, labelled(None)));
+                assert!(
+                    a11y.nodes
+                        .push_leaf(nested, labelled(Some(accesskit::Live::Assertive)))
+                );
+            }
+        }
+        let end = a11y.node_index();
+        a11y.nodes.pop();
+        let info = FrameDebugInfo {
+            viewport_size: crate::size(crate::px(800.), crate::px(600.)),
+            scale_factor: 1.,
+            tab_stop_count: 0,
+        };
+        (a11y.end_frame(info, next), start..end)
+    }
+
+    fn live_of(update: &accesskit::TreeUpdate, id: NodeId) -> Option<accesskit::Live> {
+        update
+            .nodes
+            .iter()
+            .find(|(node_id, _)| *node_id == id)
+            .and_then(|(_, node)| node.live())
+    }
+
+    #[test]
+    fn replayed_view_takes_the_live_setting_of_the_region_it_is_now_in() {
+        let (plain, nested) = (NodeId(11), NodeId(12));
+        let mut a11y = new_a11y();
+        let mut first = A11yFrame::default();
+        let (update, run) = frame_with_cached_view(&mut a11y, None, None, &mut first);
+        assert_eq!(live_of(&update, plain), None);
+
+        // the parent turns live while the view is reused: its plain label is quiet, so a change
+        // of its name raises no event, and the label that is a region of its own stays one
+        let mut second = A11yFrame::default();
+        let (update, run) = frame_with_cached_view(
+            &mut a11y,
+            Some(accesskit::Live::Polite),
+            Some((&first, run)),
+            &mut second,
+        );
+        assert_eq!(live_of(&update, plain), Some(accesskit::Live::Off));
+        assert_eq!(live_of(&update, nested), Some(accesskit::Live::Assertive));
+
+        // the parent stops being live with the view still reused: nothing it was given stays
+        let mut third = A11yFrame::default();
+        let (update, _) = frame_with_cached_view(&mut a11y, None, Some((&second, run)), &mut third);
+        assert_eq!(live_of(&update, plain), None);
+        assert_eq!(live_of(&update, nested), Some(accesskit::Live::Assertive));
+    }
+
+    #[test]
+    fn rendered_and_replayed_views_get_the_same_live_settings() {
+        let (plain, nested) = (NodeId(11), NodeId(12));
+        for live in [None, Some(accesskit::Live::Polite)] {
+            let mut a11y = new_a11y();
+            let mut first = A11yFrame::default();
+            let (rendered, run) = frame_with_cached_view(&mut a11y, live, None, &mut first);
+            let mut second = A11yFrame::default();
+            let (replayed, _) =
+                frame_with_cached_view(&mut a11y, live, Some((&first, run)), &mut second);
+            for id in [plain, nested] {
+                assert_eq!(
+                    live_of(&rendered, id),
+                    live_of(&replayed, id),
+                    "{live:?} {id:?}"
+                );
+            }
+        }
     }
 
     #[test]

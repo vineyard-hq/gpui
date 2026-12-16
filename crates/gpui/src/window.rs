@@ -8988,6 +8988,16 @@ impl Window {
         self.a11y.is_active()
     }
 
+    /// Builds the accessibility tree from the next frame on as if assistive
+    /// technology were connected, which the test platform never reports, so a
+    /// test can read it with [`Self::debug_a11y_tree_json`]. Refresh the window
+    /// after it: the first frame built sends the whole tree, later frames only
+    /// what changed.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_a11y_active_for_test(&mut self, active: bool) {
+        self.a11y.set_active_for_test(active);
+    }
+
     /// Debug representation of the last frame's accessibility information.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()

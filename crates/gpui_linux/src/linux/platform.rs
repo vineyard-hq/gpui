@@ -838,11 +838,18 @@ impl Platform for LinuxPlatform {
         #[cfg(any(feature = "wayland", feature = "x11"))]
         self.foreground_executor()
             .spawn(async move {
-                let title = if options.directories {
-                    "Open Folder"
-                } else {
-                    "Open File"
+                let title = match (&options.title, options.directories) {
+                    (Some(title), _) => title.as_str(),
+                    (None, true) => "Open Folder",
+                    (None, false) => "Open File",
                 };
+
+                // A folder chooser lists no files, so it takes no filters.
+                let filters = match options.directories {
+                    true => Vec::new(),
+                    false => options.listed_filters().map(portal_filter).collect(),
+                };
+                let current_filter = filters.first().cloned();
 
                 let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()
                     .identifier(identifier.await)
@@ -851,6 +858,8 @@ impl Platform for LinuxPlatform {
                     .accept_label(options.prompt.as_ref().map(gpui::SharedString::as_str))
                     .multiple(options.multiple)
                     .directory(options.directories)
+                    .filters(filters)
+                    .current_filter(current_filter)
                     .send()
                     .await
                 {
@@ -1756,6 +1765,44 @@ fn release_on_drop(request: Request<()>, executor: BackgroundExecutor) -> Activi
     })
 }
 
+/// The file chooser portal's filter for `filter`. Portal globs match case,
+/// so each extension becomes a pattern that matches its ASCII letters in
+/// either case.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn portal_filter(filter: &gpui::PathPromptFilter) -> ashpd::desktop::file_chooser::FileFilter {
+    let portal = ashpd::desktop::file_chooser::FileFilter::new(filter.name.as_str());
+    if filter.matches_any_file() {
+        return portal.glob("*");
+    }
+    filter
+        .extensions()
+        .iter()
+        .fold(portal, |portal, extension| {
+            portal.glob(&extension_glob(extension))
+        })
+}
+
+/// A glob such as `*.[mM][pP]3` that matches `extension` with its ASCII
+/// letters in either case and every other character as given.
+/// `PathPromptFilter` has already dropped any extension holding a glob
+/// character, so none needs escaping.
+#[cfg(any(feature = "wayland", feature = "x11", test))]
+fn extension_glob(extension: &str) -> String {
+    let mut glob = String::from("*.");
+    for character in extension.chars() {
+        match character.is_ascii_alphabetic() {
+            true => {
+                glob.push('[');
+                glob.push(character.to_ascii_lowercase());
+                glob.push(character.to_ascii_uppercase());
+                glob.push(']');
+            }
+            false => glob.push(character),
+        }
+    }
+    glob
+}
+
 #[cfg(any(feature = "wayland", feature = "x11"))]
 async fn await_idle_sleep_prevention(
     guard_rx: oneshot::Receiver<Result<ActivityGuard>>,
@@ -1776,6 +1823,24 @@ async fn await_idle_sleep_prevention(
 mod tests {
     use super::*;
     use gpui::{Point, px};
+
+    #[test]
+    fn extension_glob_matches_either_case() {
+        assert_eq!(extension_glob("m3u8"), "*.[mM]3[uU]8");
+        assert_eq!(extension_glob("CSV"), "*.[cC][sS][vV]");
+        // only ASCII letters are expanded, so a letter whose case changes its length stays as is
+        assert_eq!(extension_glob("ß"), "*.ß");
+        assert_eq!(extension_glob("é1"), "*.é1");
+        let filter = gpui::PathPromptFilter::new("Playlists", [".m3u", "*", "*.pls"]);
+        assert_eq!(
+            filter
+                .extensions()
+                .iter()
+                .map(|extension| extension_glob(extension))
+                .collect::<Vec<_>>(),
+            ["*.[mM]3[uU]", "*.[pP][lL][sS]"]
+        );
+    }
 
     #[test]
     fn power_mode_callbacks_can_reenter_and_replace_themselves() -> anyhow::Result<()> {
