@@ -2423,6 +2423,7 @@ name = "gpui_windows"
 version = "0.1.0"
 dependencies = [
  "accesskit",
+ "accesskit_consumer",
  "accesskit_windows",
  "anyhow",
  "collections",

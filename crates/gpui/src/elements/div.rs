@@ -1490,6 +1490,25 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Mark this element's accessibility node disabled, for a control that is drawn
+    /// disabled and ignores input. A disabled node advertises no click action.
+    ///
+    /// - Windows: UIA `IsEnabled` is false, and invoking, expanding or selecting it is
+    ///   refused with `UIA_E_ELEMENTNOTENABLED`.
+    /// - macOS: `isAccessibilityEnabled` is false.
+    /// - Linux (AT-SPI): a role that can be read-only (a text input, check box, switch,
+    ///   slider and the like) is exposed read-only instead of enabled and sensitive; other
+    ///   roles, buttons among them, still report enabled and sensitive.
+    ///
+    /// A disabled node also drops every action listener that would change something, such as
+    /// click, set value, expand, collapse, increment and decrement: it neither advertises them
+    /// nor hears them. Focus, scrolling, tooltips and text selection still work, and its state
+    /// (toggled, expanded, value) is still exposed.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = disabled;
+        self
+    }
+
     /// Set the toggled state for this element.
     fn aria_toggled(mut self, toggled: accesskit::Toggled) -> Self {
         self.interactivity().aria.toggled = Some(toggled);
@@ -2247,6 +2266,7 @@ pub(crate) struct AriaProperties {
     pub(crate) selected: Option<bool>,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
+    pub(crate) disabled: bool,
     pub(crate) live: Option<accesskit::Live>,
     pub(crate) numeric_value: Option<f64>,
     pub(crate) min_numeric_value: Option<f64>,
@@ -2771,9 +2791,15 @@ impl Interactivity {
                                                 if let Some(global_id) = global_id {
                                                     if !self.a11y_action_listeners.is_empty() {
                                                         let node_id = global_id.accesskit_node_id();
+                                                        let disabled = self.aria.disabled;
                                                         for (action, listener) in
                                                             self.a11y_action_listeners.drain(..)
                                                         {
+                                                            if disabled
+                                                                && !acts_while_disabled(action)
+                                                            {
+                                                                continue;
+                                                            }
                                                             window.on_a11y_action(
                                                                 node_id, action, listener,
                                                             );
@@ -3784,6 +3810,9 @@ impl Interactivity {
         if let Some(toggled) = self.aria.toggled {
             node.set_toggled(toggled);
         }
+        if self.aria.disabled {
+            node.set_disabled();
+        }
         if let Some(live) = self.aria.live {
             node.set_live(live);
         }
@@ -3829,16 +3858,40 @@ impl Interactivity {
         if let Some(count) = self.aria.column_count {
             node.set_column_count(count);
         }
-        if !self.click_listeners.is_empty() {
+        if !self.click_listeners.is_empty() && !self.aria.disabled {
             node.add_action(accesskit::Action::Click);
         }
         if self.tracked_focus_handle.is_some() || self.focusable {
             node.add_action(accesskit::Action::Focus);
         }
         for (action, _) in &self.a11y_action_listeners {
-            node.add_action(*action);
+            if !self.aria.disabled || acts_while_disabled(*action) {
+                node.add_action(*action);
+            }
         }
     }
+}
+
+/// Whether a disabled node keeps `action`: the ones that only move focus, scroll, show a
+/// tooltip or select text, and so change nothing the node stands for.
+fn acts_while_disabled(action: accesskit::Action) -> bool {
+    use accesskit::Action;
+    matches!(
+        action,
+        Action::Focus
+            | Action::Blur
+            | Action::ShowTooltip
+            | Action::HideTooltip
+            | Action::ScrollIntoView
+            | Action::ScrollToPoint
+            | Action::SetScrollOffset
+            | Action::ScrollUp
+            | Action::ScrollDown
+            | Action::ScrollLeft
+            | Action::ScrollRight
+            | Action::SetTextSelection
+            | Action::SetSequentialFocusNavigationStartingPoint
+    )
 }
 
 /// The per-frame state of an interactive element. Used for tracking stateful interactions like clicks
@@ -5835,6 +5888,114 @@ mod tests {
         let mut node = accesskit::Node::new(accesskit::Role::Status);
         Interactivity::default().write_a11y_info(&mut node);
         assert_eq!(node.live(), None);
+    }
+
+    #[test]
+    fn test_aria_disabled_marks_the_node_and_drops_its_click_action() {
+        let node = |disabled: bool| {
+            let mut element = div()
+                .id("import")
+                .role(accesskit::Role::Button)
+                .on_click(|_, _, _| {})
+                .aria_disabled(disabled);
+            let mut node = accesskit::Node::new(accesskit::Role::Button);
+            element.interactivity().write_a11y_info(&mut node);
+            node
+        };
+
+        let disabled = node(true);
+        assert!(disabled.is_disabled());
+        assert!(!disabled.supports_action(accesskit::Action::Click));
+
+        let enabled = node(false);
+        assert!(!enabled.is_disabled());
+        assert!(enabled.supports_action(accesskit::Action::Click));
+    }
+
+    /// A button with explicit click and set-value listeners that counts what reaches them.
+    struct DisabledActions {
+        disabled: bool,
+        heard: Rc<Cell<usize>>,
+    }
+
+    impl Render for DisabledActions {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let (click, set) = (self.heard.clone(), self.heard.clone());
+            div().size_full().child(
+                div()
+                    .id("import")
+                    .role(accesskit::Role::Button)
+                    .aria_label("Import")
+                    .aria_value("none")
+                    .focusable()
+                    .size(px(40.))
+                    .aria_disabled(self.disabled)
+                    .on_a11y_action(accesskit::Action::Click, move |_, _, _| {
+                        click.set(click.get() + 1)
+                    })
+                    .on_a11y_action(accesskit::Action::SetValue, move |_, _, _| {
+                        set.set(set.get() + 1)
+                    }),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn test_aria_disabled_drops_explicit_actions_that_change_something(cx: &mut TestAppContext) {
+        let run = |disabled: bool, cx: &mut TestAppContext| {
+            let heard = Rc::new(Cell::new(0));
+            let window = cx.open_window(size(px(100.), px(100.)), {
+                let heard = heard.clone();
+                move |_, _| DisabledActions { disabled, heard }
+            });
+            cx.update_window(window.into(), |_, window, cx| {
+                window.set_a11y_active_for_test(true);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let update = window
+                    .a11y
+                    .last_tree_update()
+                    .expect("a screen reader is active");
+                let (target_node, node) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some("Import"))
+                    .map(|(id, node)| (*id, node.clone()))
+                    .expect("the button is in the tree");
+                for action in [accesskit::Action::Click, accesskit::Action::SetValue] {
+                    window.handle_a11y_action(
+                        accesskit::ActionRequest {
+                            action,
+                            target_tree: accesskit::TreeId::ROOT,
+                            target_node,
+                            data: Some(accesskit::ActionData::Value("x".into())),
+                        },
+                        cx,
+                    );
+                }
+                (node, heard.get())
+            })
+            .expect("the window is open")
+        };
+
+        let (node, heard) = run(true, cx);
+        assert!(node.is_disabled());
+        assert!(!node.supports_action(accesskit::Action::Click));
+        assert!(!node.supports_action(accesskit::Action::SetValue));
+        assert!(
+            node.supports_action(accesskit::Action::Focus),
+            "it stays focusable"
+        );
+        assert_eq!(node.value(), Some("none"), "it stays readable");
+        assert_eq!(
+            heard, 0,
+            "a disabled node heard an action that changes something"
+        );
+
+        let (node, heard) = run(false, cx);
+        assert!(node.supports_action(accesskit::Action::Click));
+        assert!(node.supports_action(accesskit::Action::SetValue));
+        assert_eq!(heard, 2);
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the

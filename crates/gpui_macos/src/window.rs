@@ -2551,13 +2551,16 @@ impl PlatformWindow for MacWindow {
         };
         let action_handler = A11yActionHandler(callbacks.action);
 
-        let adapter = unsafe {
+        let mut adapter = unsafe {
             accesskit_macos::SubclassingAdapter::for_window(
                 lock.native_window as *mut c_void,
                 activation_handler,
                 action_handler,
             )
         };
+        // `open` makes the window key before the adapter exists, so that key change never
+        // reached it. An inactive adapter only records the state and raises no events.
+        let _ = adapter.update_view_focus_state(native_views::gpui_view_is_focused(&lock));
 
         lock.accesskit_adapter = Some(adapter);
     }

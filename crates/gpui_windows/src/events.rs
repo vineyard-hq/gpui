@@ -97,7 +97,14 @@ impl WindowsWindowInner {
             // press, `DefWindowProc` never sees it, so the window is never activated at all.
             // So, let's eagerly activate the window.
             WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
-            WM_ACTIVATE => self.handle_activate_msg(wparam),
+            WM_ACTIVATE => self.handle_activate_msg(handle, wparam),
+            // Each may come with the window gaining or losing the keyboard, and becoming the
+            // foreground window brings no new `WM_ACTIVATE` to a window already active in its
+            // thread, so all are checked. `DefWindowProc` still handles them.
+            WM_SETFOCUS | WM_KILLFOCUS | WM_NCACTIVATE | WM_ACTIVATEAPP => {
+                self.update_a11y_keyboard(handle);
+                None
+            }
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
             WM_SIZE => self.handle_size_msg(wparam, lparam),
@@ -801,18 +808,9 @@ impl WindowsWindowInner {
         }
     }
 
-    fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
+    fn handle_activate_msg(self: &Rc<Self>, handle: HWND, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
-
-        let events = self
-            .state
-            .a11y
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut a11y| a11y.as_mut()?.adapter.update_window_focus_state(activated));
-        if let Some(events) = events {
-            events.raise();
-        }
+        self.update_a11y_keyboard(handle);
 
         let this = self.clone();
 
@@ -848,6 +846,29 @@ impl WindowsWindowInner {
             .detach();
 
         None
+    }
+
+    /// Tells the accessibility adapter whether the window has the keyboard, when that changed
+    /// since it was last told. Before the adapter exists the state is only recorded, and
+    /// `a11y_init` seeds the adapter by checking again.
+    fn update_a11y_keyboard(&self, handle: HWND) {
+        let has_keyboard = window_has_keyboard(handle);
+        if self.state.keyboard.get() == has_keyboard {
+            return;
+        }
+        let events = match self.state.a11y.try_borrow_mut() {
+            Ok(mut a11y) => a11y
+                .as_mut()
+                .and_then(|a11y| a11y.adapter.update_window_focus_state(has_keyboard)),
+            // The adapter is busy higher up this stack; the next focus or activation message
+            // finds the state still unsent and tries again.
+            Err(_) => return,
+        };
+        self.state.keyboard.set(has_keyboard);
+        // The borrow is dropped by now, since raising may send a nested `WM_GETOBJECT`.
+        if let Some(events) = events {
+            events.raise();
+        }
     }
 
     fn handle_wm_getobject(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {

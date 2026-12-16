@@ -89,6 +89,9 @@ pub struct WindowsWindowState {
     fullscreen: Cell<Option<StyleAndBounds>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
     hwnd: HWND,
+    /// Whether the window had the keyboard when last checked, as the accessibility adapter
+    /// was last told. It is kept before the adapter exists too, so a change is sent only once.
+    pub(crate) keyboard: Cell<bool>,
     pub(crate) a11y: RefCell<Option<A11yState>>,
     pub mouse_position: Cell<Point<Pixels>>,
 }
@@ -191,6 +194,7 @@ impl WindowsWindowState {
             invalidate_devices,
             draw_coordinator,
             direct_manipulation,
+            keyboard: Cell::new(false),
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
         })
@@ -1095,7 +1099,8 @@ impl PlatformWindow for WindowsWindow {
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
         let action_handler = A11yActionHandler(callbacks.action);
-        let is_focused = unsafe { GetForegroundWindow() } == self.0.hwnd;
+        let is_focused = window_has_keyboard(self.0.hwnd);
+        self.state.keyboard.set(is_focused);
 
         let adapter = accesskit_windows::Adapter::new(
             accesskit_windows::HWND(self.0.hwnd.0),
@@ -1114,17 +1119,27 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
-        let events = {
+        // Each drawn frame checks the keyboard again too, so a change no window message of
+        // this window announced, such as focus leaving a native child for no window at all,
+        // still reaches the adapter. It costs two calls and tells the adapter only on change.
+        let has_keyboard = window_has_keyboard(self.0.hwnd);
+        let (focus_events, events) = {
             let mut a11y = self.state.a11y.borrow_mut();
-            a11y.as_mut()
-                .and_then(|a11y| a11y.adapter.update_if_active(|| tree_update))
+            let Some(a11y) = a11y.as_mut() else {
+                return;
+            };
+            let focus_events = match self.state.keyboard.replace(has_keyboard) == has_keyboard {
+                true => None,
+                false => a11y.adapter.update_window_focus_state(has_keyboard),
+            };
+            (focus_events, a11y.adapter.update_if_active(|| tree_update))
         };
         // The borrow must be dropped before raising events, because
         // `events.raise()` calls `UiaRaiseAutomationPropertyChangedEvent`
         // which may send a nested `WM_GETOBJECT` back into this window
         // procedure, re-entering `handle_wm_getobject` which also borrows
         // `self.state.a11y`.
-        if let Some(events) = events {
+        for events in [focus_events, events].into_iter().flatten() {
             events.raise();
         }
     }
@@ -1132,6 +1147,26 @@ impl PlatformWindow for WindowsWindow {
     fn a11y_update_window_bounds(&self) {
         // Windows UIA handles window bounds tracking automatically.
     }
+}
+
+/// Whether `hwnd` has the keyboard: it is the foreground window and its thread's focus is on it
+/// or a child. Neither `WM_ACTIVATE` nor `WM_SETFOCUS` says this alone, since a window opened
+/// behind the foreground lock is activated and focused within its own thread while another
+/// window keeps the keyboard, and need not get either again when it is brought forward. A
+/// minimised window can be active and foreground with no focus at all. Gpui windows have no
+/// native child windows today; a child counts so that one added later is not reported unfocused.
+pub(crate) fn window_has_keyboard(hwnd: HWND) -> bool {
+    let foreground = unsafe { GetForegroundWindow() } == hwnd;
+    let focus = unsafe { GetFocus() };
+    has_keyboard(
+        foreground,
+        focus == hwnd || unsafe { IsChild(hwnd, focus) }.as_bool(),
+    )
+}
+
+/// The rule `window_has_keyboard` applies to what Windows reports.
+fn has_keyboard(foreground: bool, focus_in_window: bool) -> bool {
+    foreground && focus_in_window
 }
 
 pub(crate) struct A11yState {
@@ -1772,5 +1807,106 @@ mod tests {
             state.update(MouseButton::Right, point(DevicePixels(10), DevicePixels(0))),
             1
         );
+    }
+
+    /// What Windows reports about a window at one moment: whether it is the foreground window,
+    /// and whether its thread's focus is on it.
+    #[derive(Clone, Copy)]
+    struct Seen {
+        foreground: bool,
+        focus_in_window: bool,
+    }
+
+    /// Opened behind another window: activated and focused in its own thread, not foreground.
+    const BEHIND: Seen = Seen {
+        foreground: false,
+        focus_in_window: true,
+    };
+    /// Brought forward by a click on the title bar or the taskbar button.
+    const FORWARD: Seen = Seen {
+        foreground: true,
+        focus_in_window: true,
+    };
+    /// Shown minimised: active and foreground, with no focus.
+    const MINIMISED: Seen = Seen {
+        foreground: true,
+        focus_in_window: false,
+    };
+
+    /// Replays a launch as the Windows adapter runs it: the window is seen as `at_init` when
+    /// the adapter is made, the first UIA client gets a placeholder tree seeded with that, the
+    /// first frame replaces it keeping its focus state, and each later state is passed on the
+    /// way `update_a11y_keyboard` passes it, only when it changed. Returns whether the focused
+    /// node was reported after the first frame and after each later state.
+    fn replay(at_init: Seen, later: &[Seen]) -> Vec<bool> {
+        use accesskit::{Node, NodeId, Role, Tree, TreeId, TreeUpdate};
+
+        struct Ignore;
+        impl accesskit_consumer::TreeChangeHandler for Ignore {
+            fn node_added(&mut self, _: &accesskit_consumer::Node) {}
+            fn node_updated(&mut self, _: &accesskit_consumer::Node, _: &accesskit_consumer::Node) {
+            }
+            fn focus_moved(
+                &mut self,
+                _: Option<&accesskit_consumer::Node>,
+                _: Option<&accesskit_consumer::Node>,
+            ) {
+            }
+            fn node_removed(&mut self, _: &accesskit_consumer::Node) {}
+        }
+
+        let seen = |state: Seen| super::has_keyboard(state.foreground, state.focus_in_window);
+        let mut told = seen(at_init);
+        let placeholder = accesskit_consumer::Tree::new(
+            TreeUpdate {
+                nodes: vec![(NodeId(0), Node::new(Role::Window))],
+                tree: Some(Tree::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            },
+            told,
+        );
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(2)]);
+        let mut tree = accesskit_consumer::Tree::new(
+            TreeUpdate {
+                nodes: vec![(NodeId(1), root), (NodeId(2), Node::new(Role::Button))],
+                tree: Some(Tree::new(NodeId(1))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(2),
+            },
+            placeholder.state().is_host_focused(),
+        );
+        let reported = |tree: &accesskit_consumer::Tree| {
+            tree.state().focus().map(|node| node.id()) == Some(tree.state().focus_id_in_tree())
+        };
+        let mut result = vec![reported(&tree)];
+        for state in later {
+            let now = seen(*state);
+            if now != told {
+                tree.update_host_focus_state_and_process_changes(now, &mut Ignore);
+                told = now;
+            }
+            result.push(reported(&tree));
+        }
+        result
+    }
+
+    #[test]
+    fn a_window_opened_behind_another_reports_focus_once_brought_forward_and_not_after() {
+        assert_eq!(
+            replay(BEHIND, &[FORWARD, BEHIND, FORWARD]),
+            [false, true, false, true]
+        );
+    }
+
+    #[test]
+    fn a_window_that_had_the_keyboard_before_accessibility_started_reports_focus_at_once() {
+        assert_eq!(replay(FORWARD, &[]), [true]);
+    }
+
+    #[test]
+    fn a_minimised_window_reports_no_focus_until_restored() {
+        assert_eq!(replay(MINIMISED, &[FORWARD]), [false, true]);
     }
 }

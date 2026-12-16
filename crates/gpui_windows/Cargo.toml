@@ -74,6 +74,9 @@ windows-registry.workspace = true
 workspace = true
 optional = true
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+accesskit_consumer.workspace = true
+
 [target.'cfg(target_os = "windows")'.build-dependencies]
 windows-registry.workspace = true
 
