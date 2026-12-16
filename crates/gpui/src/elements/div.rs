@@ -1490,6 +1490,20 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Mark this element's accessibility node disabled, for a control that is drawn
+    /// disabled and ignores input. A disabled node advertises no click action.
+    ///
+    /// - Windows: UIA `IsEnabled` is false, and invoking, expanding or selecting it is
+    ///   refused with `UIA_E_ELEMENTNOTENABLED`.
+    /// - macOS: `isAccessibilityEnabled` is false.
+    /// - Linux (AT-SPI): a role that can be read-only (a text input, check box, switch,
+    ///   slider and the like) is exposed read-only instead of enabled and sensitive; other
+    ///   roles, buttons among them, still report enabled and sensitive.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = disabled;
+        self
+    }
+
     /// Set the toggled state for this element.
     fn aria_toggled(mut self, toggled: accesskit::Toggled) -> Self {
         self.interactivity().aria.toggled = Some(toggled);
@@ -2247,6 +2261,7 @@ pub(crate) struct AriaProperties {
     pub(crate) selected: Option<bool>,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
+    pub(crate) disabled: bool,
     pub(crate) live: Option<accesskit::Live>,
     pub(crate) numeric_value: Option<f64>,
     pub(crate) min_numeric_value: Option<f64>,
@@ -3784,6 +3799,9 @@ impl Interactivity {
         if let Some(toggled) = self.aria.toggled {
             node.set_toggled(toggled);
         }
+        if self.aria.disabled {
+            node.set_disabled();
+        }
         if let Some(live) = self.aria.live {
             node.set_live(live);
         }
@@ -3829,7 +3847,7 @@ impl Interactivity {
         if let Some(count) = self.aria.column_count {
             node.set_column_count(count);
         }
-        if !self.click_listeners.is_empty() {
+        if !self.click_listeners.is_empty() && !self.aria.disabled {
             node.add_action(accesskit::Action::Click);
         }
         if self.tracked_focus_handle.is_some() || self.focusable {
@@ -5835,6 +5853,28 @@ mod tests {
         let mut node = accesskit::Node::new(accesskit::Role::Status);
         Interactivity::default().write_a11y_info(&mut node);
         assert_eq!(node.live(), None);
+    }
+
+    #[test]
+    fn test_aria_disabled_marks_the_node_and_drops_its_click_action() {
+        let node = |disabled: bool| {
+            let mut element = div()
+                .id("import")
+                .role(accesskit::Role::Button)
+                .on_click(|_, _, _| {})
+                .aria_disabled(disabled);
+            let mut node = accesskit::Node::new(accesskit::Role::Button);
+            element.interactivity().write_a11y_info(&mut node);
+            node
+        };
+
+        let disabled = node(true);
+        assert!(disabled.is_disabled());
+        assert!(!disabled.supports_action(accesskit::Action::Click));
+
+        let enabled = node(false);
+        assert!(!enabled.is_disabled());
+        assert!(enabled.supports_action(accesskit::Action::Click));
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the

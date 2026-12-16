@@ -278,6 +278,9 @@ fn node_to_json(
     if let Some(v) = node.toggled() {
         aria.insert("toggled".into(), json!(format!("{v:?}")));
     }
+    if node.is_disabled() {
+        aria.insert("disabled".into(), json!(true));
+    }
     if let Some(v) = node.live() {
         aria.insert("live".into(), json!(format!("{v:?}")));
     }
@@ -340,4 +343,27 @@ fn ephemeral_id(mut index: usize) -> String {
     }
     bytes.reverse();
     String::from_utf8(bytes).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disabled_node_reads_disabled_in_the_json() {
+        let json = |disabled: bool| {
+            let mut node = accesskit::Node::new(accesskit::Role::Button);
+            if disabled {
+                node.set_disabled();
+            }
+            node_to_json(
+                NodeId(1),
+                &node,
+                &FxHashMap::default(),
+                &NodeProvenance::default(),
+            )
+        };
+        assert_eq!(json(true)["aria"]["disabled"], serde_json::json!(true));
+        assert!(json(false)["aria"].get("disabled").is_none());
+    }
 }
