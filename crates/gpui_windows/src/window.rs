@@ -89,6 +89,10 @@ pub struct WindowsWindowState {
     fullscreen: Cell<Option<StyleAndBounds>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
     hwnd: HWND,
+    /// Whether the last `WM_ACTIVATE` activated the window. It is kept even before
+    /// accessibility starts, because showing the window in `open_window` activates it before
+    /// the adapter exists, and the adapter is seeded with it.
+    pub(crate) activated: Cell<bool>,
     pub(crate) a11y: RefCell<Option<A11yState>>,
     pub mouse_position: Cell<Point<Pixels>>,
 }
@@ -191,6 +195,7 @@ impl WindowsWindowState {
             invalidate_devices,
             draw_coordinator,
             direct_manipulation,
+            activated: Cell::new(false),
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
         })
@@ -1095,7 +1100,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
         let action_handler = A11yActionHandler(callbacks.action);
-        let is_focused = unsafe { GetForegroundWindow() } == self.0.hwnd;
+        let is_focused = a11y_window_focused(
+            self.state.activated.get(),
+            unsafe { GetForegroundWindow() } == self.0.hwnd,
+        );
 
         let adapter = accesskit_windows::Adapter::new(
             accesskit_windows::HWND(self.0.hwnd.0),
@@ -1132,6 +1140,14 @@ impl PlatformWindow for WindowsWindow {
     fn a11y_update_window_bounds(&self) {
         // Windows UIA handles window bounds tracking automatically.
     }
+}
+
+/// Whether a new accessibility adapter should treat its window as focused. The window is
+/// usually shown, and so activated, before the adapter exists, and that `WM_ACTIVATE` never
+/// reaches the adapter, so the activation it recorded counts as much as the foreground window.
+/// An adapter seeded unfocused reports no focused element until the window is activated again.
+fn a11y_window_focused(activated: bool, foreground: bool) -> bool {
+    activated || foreground
 }
 
 pub(crate) struct A11yState {
@@ -1772,5 +1788,69 @@ mod tests {
             state.update(MouseButton::Right, point(DevicePixels(10), DevicePixels(0))),
             1
         );
+    }
+
+    /// The launch sequence as the Windows adapter runs it: `WM_ACTIVATE` arrives while the
+    /// window is shown, before the adapter exists; the first UIA client gets a placeholder tree
+    /// seeded with the window focus; the first frame replaces it, keeping that focus state.
+    fn launch(activated_before_adapter: bool, foreground: bool) -> accesskit_consumer::Tree {
+        use accesskit::{Node, NodeId, Role, Tree, TreeId, TreeUpdate};
+
+        let seed = super::a11y_window_focused(activated_before_adapter, foreground);
+        let placeholder = accesskit_consumer::Tree::new(
+            TreeUpdate {
+                nodes: vec![(NodeId(0), Node::new(Role::Window))],
+                tree: Some(Tree::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            },
+            seed,
+        );
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(2)]);
+        accesskit_consumer::Tree::new(
+            TreeUpdate {
+                nodes: vec![(NodeId(1), root), (NodeId(2), Node::new(Role::Button))],
+                tree: Some(Tree::new(NodeId(1))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(2),
+            },
+            placeholder.state().is_host_focused(),
+        )
+    }
+
+    #[test]
+    fn focus_is_reported_when_the_window_was_activated_before_accessibility_started() {
+        let tree = launch(true, false);
+        let focus = tree.state().focus().map(|node| node.id());
+        assert_eq!(focus, Some(tree.state().focus_id_in_tree()));
+        assert_eq!(tree.state().focus_in_tree().role(), accesskit::Role::Button);
+    }
+
+    #[test]
+    fn focus_is_reported_for_the_foreground_window() {
+        assert!(launch(false, true).state().focus().is_some());
+    }
+
+    #[test]
+    fn an_inactive_window_reports_no_focus_until_it_is_activated() {
+        struct Ignore;
+        impl accesskit_consumer::TreeChangeHandler for Ignore {
+            fn node_added(&mut self, _: &accesskit_consumer::Node) {}
+            fn node_updated(&mut self, _: &accesskit_consumer::Node, _: &accesskit_consumer::Node) {
+            }
+            fn focus_moved(
+                &mut self,
+                _: Option<&accesskit_consumer::Node>,
+                _: Option<&accesskit_consumer::Node>,
+            ) {
+            }
+            fn node_removed(&mut self, _: &accesskit_consumer::Node) {}
+        }
+
+        let mut tree = launch(false, false);
+        assert!(tree.state().focus().is_none());
+        tree.update_host_focus_state_and_process_changes(true, &mut Ignore);
+        assert!(tree.state().focus().is_some());
     }
 }
