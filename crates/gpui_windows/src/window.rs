@@ -89,10 +89,9 @@ pub struct WindowsWindowState {
     fullscreen: Cell<Option<StyleAndBounds>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
     hwnd: HWND,
-    /// Whether the last `WM_ACTIVATE` activated the window. It is kept even before
-    /// accessibility starts, because showing the window in `open_window` activates it before
-    /// the adapter exists, and the adapter is seeded with it.
-    pub(crate) activated: Cell<bool>,
+    /// Whether the window had the keyboard when last checked, as the accessibility adapter
+    /// was last told. It is kept before the adapter exists too, so a change is sent only once.
+    pub(crate) keyboard: Cell<bool>,
     pub(crate) a11y: RefCell<Option<A11yState>>,
     pub mouse_position: Cell<Point<Pixels>>,
 }
@@ -195,7 +194,7 @@ impl WindowsWindowState {
             invalidate_devices,
             draw_coordinator,
             direct_manipulation,
-            activated: Cell::new(false),
+            keyboard: Cell::new(false),
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
         })
@@ -1100,10 +1099,8 @@ impl PlatformWindow for WindowsWindow {
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
         let action_handler = A11yActionHandler(callbacks.action);
-        let is_focused = a11y_window_focused(
-            self.state.activated.get(),
-            unsafe { GetForegroundWindow() } == self.0.hwnd,
-        );
+        let is_focused = window_has_keyboard(self.0.hwnd);
+        self.state.keyboard.set(is_focused);
 
         let adapter = accesskit_windows::Adapter::new(
             accesskit_windows::HWND(self.0.hwnd.0),
@@ -1142,12 +1139,23 @@ impl PlatformWindow for WindowsWindow {
     }
 }
 
-/// Whether a new accessibility adapter should treat its window as focused. The window is
-/// usually shown, and so activated, before the adapter exists, and that `WM_ACTIVATE` never
-/// reaches the adapter, so the activation it recorded counts as much as the foreground window.
-/// An adapter seeded unfocused reports no focused element until the window is activated again.
-fn a11y_window_focused(activated: bool, foreground: bool) -> bool {
-    activated || foreground
+/// Whether `hwnd` has the keyboard: it is the foreground window and its thread's focus is on it
+/// or a child. Neither `WM_ACTIVATE` nor `WM_SETFOCUS` says this alone, since a window opened
+/// behind the foreground lock is activated and focused within its own thread while another
+/// window keeps the keyboard, and gets neither message again when it is brought forward. A
+/// minimised window can be active and foreground with no focus at all.
+pub(crate) fn window_has_keyboard(hwnd: HWND) -> bool {
+    let foreground = unsafe { GetForegroundWindow() } == hwnd;
+    let focus = unsafe { GetFocus() };
+    has_keyboard(
+        foreground,
+        focus == hwnd || unsafe { IsChild(hwnd, focus) }.as_bool(),
+    )
+}
+
+/// The rule `window_has_keyboard` applies to what Windows reports.
+fn has_keyboard(foreground: bool, focus_in_window: bool) -> bool {
+    foreground && focus_in_window
 }
 
 pub(crate) struct A11yState {
@@ -1790,50 +1798,38 @@ mod tests {
         );
     }
 
-    /// The launch sequence as the Windows adapter runs it: `WM_ACTIVATE` arrives while the
-    /// window is shown, before the adapter exists; the first UIA client gets a placeholder tree
-    /// seeded with the window focus; the first frame replaces it, keeping that focus state.
-    fn launch(activated_before_adapter: bool, foreground: bool) -> accesskit_consumer::Tree {
+    /// What Windows reports about a window at one moment: whether it is the foreground window,
+    /// and whether its thread's focus is on it.
+    #[derive(Clone, Copy)]
+    struct Seen {
+        foreground: bool,
+        focus_in_window: bool,
+    }
+
+    /// Opened behind another window: activated and focused in its own thread, not foreground.
+    const BEHIND: Seen = Seen {
+        foreground: false,
+        focus_in_window: true,
+    };
+    /// Brought forward by a click on the title bar or the taskbar button.
+    const FORWARD: Seen = Seen {
+        foreground: true,
+        focus_in_window: true,
+    };
+    /// Shown minimised: active and foreground, with no focus.
+    const MINIMISED: Seen = Seen {
+        foreground: true,
+        focus_in_window: false,
+    };
+
+    /// Replays a launch as the Windows adapter runs it: the window is seen as `at_init` when
+    /// the adapter is made, the first UIA client gets a placeholder tree seeded with that, the
+    /// first frame replaces it keeping its focus state, and each later state is passed on the
+    /// way `update_a11y_keyboard` passes it, only when it changed. Returns whether the focused
+    /// node was reported after the first frame and after each later state.
+    fn replay(at_init: Seen, later: &[Seen]) -> Vec<bool> {
         use accesskit::{Node, NodeId, Role, Tree, TreeId, TreeUpdate};
 
-        let seed = super::a11y_window_focused(activated_before_adapter, foreground);
-        let placeholder = accesskit_consumer::Tree::new(
-            TreeUpdate {
-                nodes: vec![(NodeId(0), Node::new(Role::Window))],
-                tree: Some(Tree::new(NodeId(0))),
-                tree_id: TreeId::ROOT,
-                focus: NodeId(0),
-            },
-            seed,
-        );
-        let mut root = Node::new(Role::Window);
-        root.set_children(vec![NodeId(2)]);
-        accesskit_consumer::Tree::new(
-            TreeUpdate {
-                nodes: vec![(NodeId(1), root), (NodeId(2), Node::new(Role::Button))],
-                tree: Some(Tree::new(NodeId(1))),
-                tree_id: TreeId::ROOT,
-                focus: NodeId(2),
-            },
-            placeholder.state().is_host_focused(),
-        )
-    }
-
-    #[test]
-    fn focus_is_reported_when_the_window_was_activated_before_accessibility_started() {
-        let tree = launch(true, false);
-        let focus = tree.state().focus().map(|node| node.id());
-        assert_eq!(focus, Some(tree.state().focus_id_in_tree()));
-        assert_eq!(tree.state().focus_in_tree().role(), accesskit::Role::Button);
-    }
-
-    #[test]
-    fn focus_is_reported_for_the_foreground_window() {
-        assert!(launch(false, true).state().focus().is_some());
-    }
-
-    #[test]
-    fn an_inactive_window_reports_no_focus_until_it_is_activated() {
         struct Ignore;
         impl accesskit_consumer::TreeChangeHandler for Ignore {
             fn node_added(&mut self, _: &accesskit_consumer::Node) {}
@@ -1848,9 +1844,58 @@ mod tests {
             fn node_removed(&mut self, _: &accesskit_consumer::Node) {}
         }
 
-        let mut tree = launch(false, false);
-        assert!(tree.state().focus().is_none());
-        tree.update_host_focus_state_and_process_changes(true, &mut Ignore);
-        assert!(tree.state().focus().is_some());
+        let seen = |state: Seen| super::has_keyboard(state.foreground, state.focus_in_window);
+        let mut told = seen(at_init);
+        let placeholder = accesskit_consumer::Tree::new(
+            TreeUpdate {
+                nodes: vec![(NodeId(0), Node::new(Role::Window))],
+                tree: Some(Tree::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            },
+            told,
+        );
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(2)]);
+        let mut tree = accesskit_consumer::Tree::new(
+            TreeUpdate {
+                nodes: vec![(NodeId(1), root), (NodeId(2), Node::new(Role::Button))],
+                tree: Some(Tree::new(NodeId(1))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(2),
+            },
+            placeholder.state().is_host_focused(),
+        );
+        let reported = |tree: &accesskit_consumer::Tree| {
+            tree.state().focus().map(|node| node.id()) == Some(tree.state().focus_id_in_tree())
+        };
+        let mut result = vec![reported(&tree)];
+        for state in later {
+            let now = seen(*state);
+            if now != told {
+                tree.update_host_focus_state_and_process_changes(now, &mut Ignore);
+                told = now;
+            }
+            result.push(reported(&tree));
+        }
+        result
+    }
+
+    #[test]
+    fn a_window_opened_behind_another_reports_focus_once_brought_forward_and_not_after() {
+        assert_eq!(
+            replay(BEHIND, &[FORWARD, BEHIND, FORWARD]),
+            [false, true, false, true]
+        );
+    }
+
+    #[test]
+    fn a_window_that_had_the_keyboard_before_accessibility_started_reports_focus_at_once() {
+        assert_eq!(replay(FORWARD, &[]), [true]);
+    }
+
+    #[test]
+    fn a_minimised_window_reports_no_focus_until_restored() {
+        assert_eq!(replay(MINIMISED, &[FORWARD]), [false, true]);
     }
 }
