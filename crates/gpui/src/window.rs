@@ -14790,7 +14790,9 @@ mod tests {
         let frame_index = Rc::new(Cell::new(0usize));
 
         let (view, cx) = cx.add_window_view(|window, _| {
-            window.set_max_inactive_image_atlas_bytes(1024);
+            // Room for one padded 16 by 16 image, 18 texels a side at four bytes each, but
+            // not for two.
+            window.set_max_inactive_image_atlas_bytes(2048);
             AtlasTestView {
                 image: Some(image_a.clone()),
                 frame_index: frame_index.clone(),
