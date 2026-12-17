@@ -38,6 +38,7 @@ use crate::{
     FocusHandle, InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window,
     util::FluentBuilder, window::with_element_arena,
 };
+use gpui_util::collections::FxHasher;
 use std::{
     any::Any,
     fmt::{self, Debug, Display},
@@ -109,7 +110,7 @@ pub trait Element: 'static + Sized {
     ///
     /// Note: inclusion in accessibility tree requires non-`None` [`id`][Element::id].
     ///
-    /// See the [accessibility guide](crate::_accessibility) for an overview.
+    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     fn a11y_role(&self) -> Option<accesskit::Role> {
         None
     }
@@ -117,7 +118,7 @@ pub trait Element: 'static + Sized {
     /// Write accessibility properties to the given node.
     /// Called only when `a11y_role()` returns `Some`.
     ///
-    /// See the [accessibility guide](crate::_accessibility) for an overview.
+    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     fn write_a11y_info(&self, _node: &mut accesskit::Node) {}
 
     /// Add synthetic child nodes to an [`Element`] that has an
@@ -127,7 +128,7 @@ pub trait Element: 'static + Sized {
     /// correspond to any GPUI element. For example, a custom text field element
     /// may want to inject synthetic child nodes for the text content.
     ///
-    /// See [Synthetic children](crate::_accessibility#synthetic-children) in
+    /// See [Synthetic children](https://gpui.rs/docs/app/accessibility/#synthetic-children) in
     /// the accessibility guide for more detail.
     fn a11y_synthetic_children(
         &mut self,
@@ -243,7 +244,7 @@ impl PathHash {
     /// The hash of this path with `id` appended.
     pub(crate) fn extend(self, id: &ElementId) -> Self {
         use std::hash::{Hash, Hasher};
-        let mut hasher = collections::FxHasher::with_seed(self.0 as usize);
+        let mut hasher = FxHasher::with_seed(self.0 as usize);
         id.hash(&mut hasher);
         Self(hasher.finish())
     }
@@ -262,6 +263,11 @@ impl GlobalElementId {
             ids: Arc::from(ids),
             hash,
         }
+    }
+
+    /// Whether another clone of this id is still alive.
+    pub(crate) fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.ids) > 1
     }
 
     pub(crate) fn accesskit_node_id(&self) -> accesskit::NodeId {
@@ -862,7 +868,7 @@ impl Element for Empty {
 #[inline(never)]
 fn prepare_element_id(element_id: ElementId, window: &mut Window) -> GlobalElementId {
     window.element_id_stack.push(element_id);
-    window.element_id_stack.global_id()
+    window.current_global_id()
 }
 
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -892,7 +898,7 @@ mod global_element_id_tests {
     }
 
     fn fx_hash(value: &impl Hash) -> u64 {
-        let mut hasher = collections::FxHasher::default();
+        let mut hasher = FxHasher::default();
         value.hash(&mut hasher);
         hasher.finish()
     }

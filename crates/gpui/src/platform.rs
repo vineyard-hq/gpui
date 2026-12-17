@@ -39,8 +39,8 @@ pub(crate) type PlatformScreenCaptureFrame =
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, Corners,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
-    FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId, GpuSpecs, Hsla, ImageSource, Keymap,
-    LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
+    FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuSpecs, Hsla, ImageSource,
+    Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
     RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene, ShapedGlyph,
     ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window, WindowControlArea,
     hash, point, px, size,
@@ -49,15 +49,15 @@ use crate::{
 use anyhow::bail;
 use anyhow::{Context as _, Result};
 use async_task::Runnable;
-use collections::FxHashMap;
 use futures::channel::oneshot;
+use gpui_scheduler::Instant;
+pub use gpui_scheduler::RunnableMeta;
+use gpui_util::collections::FxHashMap;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 use image::RgbaImage;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::{DynamicImage, Frame, Rgba};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-use scheduler::Instant;
-pub use scheduler::RunnableMeta;
 use schemars::JsonSchema;
 use seahash::SeaHasher;
 use serde::{Deserialize, Serialize};
@@ -74,7 +74,10 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use strum::EnumIter;
 use uuid::Uuid;
@@ -208,9 +211,6 @@ impl ActivityGuard {
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[inline]
 pub fn guess_compositor() -> &'static str {
-    if std::env::var_os("ZED_HEADLESS").is_some() {
-        return "headless";
-    }
     GraphicalEnvironment::detect().guess_compositor()
 }
 
@@ -1465,6 +1465,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn set_edited(&mut self, _edited: bool) {}
     fn set_document_path(&self, _path: Option<&std::path::Path>) {}
+    fn can_preview_files(&self) -> bool {
+        false
+    }
+    fn preview_file(&self, _path: &Path, _dismiss_keystrokes: Vec<KeybindingKeystroke>) {}
     fn toggle_simple_fullscreen(&self) {}
     fn is_simple_fullscreen(&self) -> bool {
         false
@@ -1603,7 +1607,36 @@ pub trait PlatformHeadlessRenderer {
 
     /// Returns the sprite atlas used by this renderer.
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+
+    /// Waits for frames submitted by [`Self::render_scene`] since the last call to
+    /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]
+    /// when this renderer can't measure GPU work.
+    #[cfg(feature = "bench-support")]
+    fn take_gpu_stats(&mut self) -> Result<GpuStats> {
+        Err(GpuStatsUnsupported.into())
+    }
 }
+
+/// GPU statistics for frames submitted by [`PlatformHeadlessRenderer::render_scene`].
+#[cfg(feature = "bench-support")]
+#[derive(Clone, Debug, Default)]
+pub struct GpuStats {
+    /// How long the GPU spent executing each frame, in submission order.
+    pub frame_times: Vec<std::time::Duration>,
+    /// How many times vertex shaders ran for each frame, in submission order.
+    /// Unlike frame times, this doesn't depend on GPU clocks or load.
+    pub vertex_shader_invocations: Vec<u64>,
+    /// How many times fragment shaders ran for each frame, in submission order.
+    /// Unlike frame times, this doesn't depend on GPU clocks or load.
+    pub fragment_shader_invocations: Vec<u64>,
+}
+
+/// Returned by [`PlatformHeadlessRenderer::take_gpu_stats`] when the renderer
+/// can't measure GPU work.
+#[cfg(feature = "bench-support")]
+#[derive(Debug, thiserror::Error)]
+#[error("this renderer can't measure GPU work")]
+pub struct GpuStatsUnsupported;
 
 /// Type alias for runnables with metadata.
 /// Previously an enum with a single variant, now simplified to a direct type alias.
@@ -1789,7 +1822,7 @@ impl PlatformTextSystem for NoopTextSystem {
                 .unwrap()
                 .width
             / metrics.units_per_em as f32;
-        let mut glyphs = Vec::new();
+        let mut glyphs = crate::ShapedGlyphs::default();
         for (ix, c) in text.char_indices() {
             if let Some(glyph) = self.glyph_for_char(FontId(0), c) {
                 glyphs.push(ShapedGlyph {
@@ -1927,6 +1960,14 @@ pub trait PlatformAtlas {
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
 
+    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
+
+    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
+
+    /// Returns `true` if the atlas was cleared or any glyph tile was removed
+    /// since the last call.
+    fn take_glyphs_invalidated(&self) -> bool;
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
@@ -1938,16 +1979,34 @@ pub trait AtlasBackend {
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
+        is_image: bool,
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile>;
 
     fn remove(&mut self, tile: AtlasTile);
+
+    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
+}
+
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct AtlasInvalidationFlag(Arc<AtomicBool>);
+
+impl AtlasInvalidationFlag {
+    pub fn mark(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn take(&self) -> bool {
+        self.0.load(Ordering::Acquire) && self.0.swap(false, Ordering::AcqRel)
+    }
 }
 
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    glyphs_invalidated: AtlasInvalidationFlag,
     pub backend: Backend,
 }
 
@@ -1955,8 +2014,13 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            glyphs_invalidated: AtlasInvalidationFlag::default(),
             backend,
         }
+    }
+
+    pub fn glyphs_invalidated_flag(&self) -> AtlasInvalidationFlag {
+        self.glyphs_invalidated.clone()
     }
 
     pub fn contains(&self, key: &AtlasKey) -> bool {
@@ -1966,6 +2030,7 @@ impl<Backend> AtlasState<Backend> {
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
         reset_backend(&mut self.backend);
+        self.glyphs_invalidated.mark();
     }
 }
 
@@ -1989,18 +2054,19 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                     return Ok(None);
                 };
                 let kind = entry.key().texture_kind();
+                let is_image = matches!(entry.key(), AtlasKey::Image(_));
                 let tile = match entry.key() {
                     AtlasKey::Svg(_) => {
                         let (padded_size, padded) = pad_alpha_mask(size, &bytes);
-                        let tile = self.backend.insert(kind, padded_size, &padded)?;
+                        let tile = self.backend.insert(kind, is_image, padded_size, &padded)?;
                         inset_tile(tile, SVG_TILE_PADDING)
                     }
                     AtlasKey::Image(_) if packs_with_border(size) => {
                         let (padded_size, padded) = pad_image(size, &bytes);
-                        let tile = self.backend.insert(kind, padded_size, &padded)?;
+                        let tile = self.backend.insert(kind, is_image, padded_size, &padded)?;
                         inset_tile(tile, IMAGE_TILE_PADDING)
                     }
-                    _ => self.backend.insert(kind, size, &bytes)?,
+                    _ => self.backend.insert(kind, is_image, size, &bytes)?,
                 };
                 entry.insert(tile);
                 Ok(Some(tile))
@@ -2011,7 +2077,31 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn remove(&mut self, key: &AtlasKey) {
         if let Some(tile) = self.tiles_by_key.remove(key) {
             self.backend.remove(tile);
+            if matches!(key, AtlasKey::Glyph(_)) {
+                self.glyphs_invalidated.mark();
+            }
         }
+    }
+
+    pub fn remove_where(&mut self, mut predicate: impl FnMut(&AtlasKey) -> bool) {
+        let backend = &mut self.backend;
+        let mut removed_glyph = false;
+        self.tiles_by_key.retain(|key, tile| {
+            if predicate(key) {
+                removed_glyph |= matches!(key, AtlasKey::Glyph(_));
+                backend.remove(*tile);
+                false
+            } else {
+                true
+            }
+        });
+        if removed_glyph {
+            self.glyphs_invalidated.mark();
+        }
+    }
+
+    pub fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
+        self.backend.texture_bytes(texture_id)
     }
 }
 
@@ -2042,22 +2132,20 @@ fn pad_alpha_mask(size: Size<DevicePixels>, bytes: &[u8]) -> (Size<DevicePixels>
     (padded_size, padded)
 }
 
-/// Texels kept around every packed image tile, each a copy of the image's nearest edge texel. An
-/// image drawn scaled or at a fractional offset makes the linear sampler read up to one texel past
-/// the tile's edge, which would otherwise blend in the image packed next to it. Copies of the edge
-/// keep the border as opaque as the image, where transparent texels would fade it.
+/// Texels kept around every image tile, each a copy of the image's nearest edge texel. An image
+/// drawn scaled or at a fractional offset makes the linear sampler read up to one texel past
+/// the tile's edge, which would otherwise blend in the image packed next to it. Copies of the
+/// edge keep the border as opaque as the image, where transparent texels would fade it.
 const IMAGE_TILE_PADDING: i32 = 1;
 
-/// The default atlas side every backend packs smaller images into. An image that already fills a
-/// default-sized texture on both sides, or exceeds it on either side, gets its own texture or
-/// keeps fitting up to the largest texture the device allows without overflowing it.
-const PACKED_IMAGE_SIDE: i32 = 1024;
+/// The longest side every backend still packs into a texture it shares with other tiles. A
+/// longer image gets a texture of its own, where the sampler clamps at the image's edge, so it
+/// needs no border and keeps fitting up to the largest texture the device allows.
+const PACKED_IMAGE_SIDE: i32 = 512;
 
-/// Whether an image of `size` can be packed beside others in a default-sized atlas and so needs a
-/// border.
+/// Whether an image of `size` would be packed beside others and so needs a border.
 fn packs_with_border(size: Size<DevicePixels>) -> bool {
-    size.width.0.min(size.height.0) < PACKED_IMAGE_SIDE
-        && size.width.0.max(size.height.0) <= PACKED_IMAGE_SIDE
+    size.width.0.max(size.height.0) <= PACKED_IMAGE_SIDE
 }
 
 /// Copies a four-bytes-per-texel image into the middle of a buffer that is
@@ -2119,31 +2207,54 @@ fn inset_tile(tile: AtlasTile, padding: i32) -> AtlasTile {
 /// A sprite atlas for windows without a GPU. It hands out uniquely identified
 /// tiles without uploading any pixels, so glyph, SVG, and image painting can
 /// run to completion in tests and headless platforms.
-#[derive(Default)]
-pub struct HeadlessAtlas(parking_lot::Mutex<AtlasState<HeadlessAtlasBackend>>);
+pub struct HeadlessAtlas {
+    state: parking_lot::Mutex<AtlasState<HeadlessAtlasBackend>>,
+    glyphs_invalidated: AtlasInvalidationFlag,
+}
+
+impl Default for HeadlessAtlas {
+    fn default() -> Self {
+        let state = AtlasState::default();
+        let glyphs_invalidated = state.glyphs_invalidated_flag();
+        Self {
+            state: parking_lot::Mutex::new(state),
+            glyphs_invalidated,
+        }
+    }
+}
 
 #[doc(hidden)]
 #[derive(Default)]
 pub struct HeadlessAtlasBackend {
     next_id: u32,
+    texture_bytes: FxHashMap<AtlasTextureId, usize>,
 }
 
 impl AtlasBackend for HeadlessAtlasBackend {
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
+        _is_image: bool,
         size: Size<DevicePixels>,
         _bytes: &[u8],
     ) -> Result<AtlasTile> {
         self.next_id += 1;
-        let texture_id = self.next_id;
+        let texture_id = AtlasTextureId {
+            index: self.next_id,
+            kind,
+        };
         self.next_id += 1;
         let tile_id = self.next_id;
+        let bytes_per_pixel = match kind {
+            AtlasTextureKind::Monochrome => 1,
+            AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
+        };
+        let bytes = (size.width.0.max(0) as usize)
+            .saturating_mul(size.height.0.max(0) as usize)
+            .saturating_mul(bytes_per_pixel);
+        self.texture_bytes.insert(texture_id, bytes);
         Ok(AtlasTile {
-            texture_id: AtlasTextureId {
-                index: texture_id,
-                kind,
-            },
+            texture_id,
             tile_id: TileId(tile_id),
             padding: 0,
             bounds: Bounds {
@@ -2153,7 +2264,13 @@ impl AtlasBackend for HeadlessAtlasBackend {
         })
     }
 
-    fn remove(&mut self, _tile: AtlasTile) {}
+    fn remove(&mut self, tile: AtlasTile) {
+        self.texture_bytes.remove(&tile.texture_id);
+    }
+
+    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
+        self.texture_bytes.get(&texture_id).copied().unwrap_or(0)
+    }
 }
 
 impl PlatformAtlas for HeadlessAtlas {
@@ -2162,16 +2279,28 @@ impl PlatformAtlas for HeadlessAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.0.lock().get_or_insert_with(key, build)
+        self.state.lock().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.0.lock().remove(key);
+        self.state.lock().remove(key);
+    }
+
+    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+        self.state.lock().remove_where(predicate);
+    }
+
+    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
+        self.state.lock().texture_bytes(texture_id)
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        self.glyphs_invalidated.take()
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, key: &AtlasKey) -> bool {
-        self.0.lock().contains(key)
+        self.state.lock().contains(key)
     }
 }
 
@@ -3852,6 +3981,11 @@ pub(crate) fn decode_webp_image(
     }
 }
 
+#[derive(Default)]
+struct ImageAssetClaims(FxHashMap<u64, usize>);
+
+impl Global for ImageAssetClaims {}
+
 impl Hash for Image {
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u64(self.id);
@@ -3903,6 +4037,28 @@ impl Image {
     /// Use the GPUI `remove_asset` API to drop this image, if possible.
     pub fn remove_asset(self: Arc<Self>, cx: &mut App) {
         ImageSource::Image(self).remove_asset(cx);
+    }
+
+    /// Records a user of this image's decoded asset, so that [`Self::release_asset`] keeps
+    /// the asset cached until every claim is released.
+    pub fn claim_asset(&self, cx: &mut App) {
+        *cx.default_global::<ImageAssetClaims>()
+            .0
+            .entry(self.id)
+            .or_default() += 1;
+    }
+
+    /// Releases a claim from [`Self::claim_asset`], and removes the decoded asset once no
+    /// claims remain.
+    pub fn release_asset(self: Arc<Self>, cx: &mut App) {
+        let claims = &mut cx.default_global::<ImageAssetClaims>().0;
+        match claims.get_mut(&self.id) {
+            Some(count) if *count > 1 => *count -= 1,
+            _ => {
+                claims.remove(&self.id);
+                self.remove_asset(cx);
+            }
+        }
     }
 
     /// Check whether this image is present in GPUI's asset cache (loading or
@@ -4225,6 +4381,7 @@ mod atlas_tests {
         fn insert(
             &mut self,
             kind: AtlasTextureKind,
+            _is_image: bool,
             size: Size<DevicePixels>,
             bytes: &[u8],
         ) -> Result<AtlasTile> {
@@ -4246,6 +4403,10 @@ mod atlas_tests {
 
         fn remove(&mut self, tile: AtlasTile) {
             self.removed_tiles.push(tile);
+        }
+
+        fn texture_bytes(&self, _texture_id: AtlasTextureId) -> usize {
+            0
         }
     }
 
@@ -4377,16 +4538,12 @@ mod atlas_tests {
     fn oversized_and_full_atlas_images_stay_unpadded() -> Result<()> {
         let mut state = AtlasState::new(RecordingAtlasBackend::default());
         let packed_cover = Size {
-            width: DevicePixels(640),
-            height: DevicePixels(640),
-        };
-        let packed_banner = Size {
             width: DevicePixels(PACKED_IMAGE_SIDE),
-            height: DevicePixels(512),
+            height: DevicePixels(256),
         };
         let full_atlas = Size {
-            width: DevicePixels(PACKED_IMAGE_SIDE),
-            height: DevicePixels(PACKED_IMAGE_SIDE),
+            width: DevicePixels(1024),
+            height: DevicePixels(1024),
         };
         let oversized = Size {
             width: DevicePixels(16384),
@@ -4394,7 +4551,6 @@ mod atlas_tests {
         };
 
         assert!(packs_with_border(packed_cover));
-        assert!(packs_with_border(packed_banner));
         assert!(!packs_with_border(full_atlas));
         assert!(!packs_with_border(oversized));
 
@@ -4407,6 +4563,79 @@ mod atlas_tests {
         assert_eq!(tile.bounds.origin, Point::default());
         assert_eq!(tile.bounds.size, full_atlas);
         assert_eq!(state.backend.inserted[0].0, full_atlas);
+        Ok(())
+    }
+
+    #[test]
+    fn remove_where_evicts_matching_entries() -> Result<()> {
+        let mut state = AtlasState::new(RecordingAtlasBackend::default());
+        let key_one = image_key(1);
+        let key_two = image_key(2);
+        let key_three = image_key(3);
+        let tile_one = state
+            .get_or_insert_with(key_one.clone(), &mut build_tile)?
+            .context("builder should produce a tile")?;
+        state
+            .get_or_insert_with(key_two.clone(), &mut build_tile)?
+            .context("builder should produce a tile")?;
+        let tile_three = state
+            .get_or_insert_with(key_three.clone(), &mut build_tile)?
+            .context("builder should produce a tile")?;
+
+        state.remove_where(|key| match key {
+            AtlasKey::Image(params) => params.image_id.0 % 2 == 1,
+            _ => false,
+        });
+
+        assert!(!state.contains(&key_one));
+        assert!(state.contains(&key_two));
+        assert!(!state.contains(&key_three));
+        assert_eq!(state.backend.removed_tiles.len(), 2);
+        assert!(state.backend.removed_tiles.contains(&tile_one));
+        assert!(state.backend.removed_tiles.contains(&tile_three));
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_invalidation_flag_tracks_clears_and_glyph_removals_only() -> Result<()> {
+        let mut state = AtlasState::new(RecordingAtlasBackend::default());
+        let invalidated = state.glyphs_invalidated_flag();
+        let image = image_key(1);
+        let glyph = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(42),
+            font_size: px(14.),
+            subpixel_variant: Point::default(),
+            scale_factor: 2.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+            hinted: true,
+        });
+
+        state.get_or_insert_with(image.clone(), &mut build_tile)?;
+        state.get_or_insert_with(glyph.clone(), &mut build_tile)?;
+        assert!(!invalidated.take());
+
+        state.remove(&image);
+        assert!(!invalidated.take());
+
+        state.remove(&glyph);
+        assert!(invalidated.take());
+        assert!(!invalidated.take());
+
+        state.get_or_insert_with(image.clone(), &mut build_tile)?;
+        state.get_or_insert_with(glyph.clone(), &mut build_tile)?;
+        state.remove_where(|key| matches!(key, AtlasKey::Image(_)));
+        assert!(!invalidated.take());
+
+        state.remove_where(|key| matches!(key, AtlasKey::Glyph(_)));
+        assert!(invalidated.take());
+        assert!(!invalidated.take());
+
+        state.clear(|_| {});
+        assert!(invalidated.take());
+        assert!(!invalidated.take());
         Ok(())
     }
 }
@@ -4459,7 +4688,7 @@ mod frame_signal_tests {
 #[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use gpui_util::collections::FxHashSet;
 
     #[test]
     fn test_path_prompt_filter_reads_extensions_one_way() {
@@ -4620,7 +4849,7 @@ mod tests {
             .flatten()
             .map(WindowButton::id)
             .collect();
-        let unique_button_ids = button_ids.iter().copied().collect::<HashSet<_>>();
+        let unique_button_ids = button_ids.iter().copied().collect::<FxHashSet<_>>();
         assert_eq!(unique_button_ids.len(), button_ids.len());
         assert_eq!(layout.format(), "close:maximize,minimize");
     }
