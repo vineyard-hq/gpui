@@ -2612,6 +2612,18 @@ impl Interactivity {
                                         None
                                     };
 
+                                    // A tooltip scheduled in an earlier frame checks the hitbox
+                                    // of this one, since hitbox ids change every frame.
+                                    if self.tooltip_builder.is_some()
+                                        && let Some(hitbox) = hitbox.as_ref()
+                                        && let Some(element_state) = element_state.as_mut()
+                                    {
+                                        *element_state
+                                            .tooltip_hitbox
+                                            .get_or_insert_with(Default::default)
+                                            .borrow_mut() = Some(hitbox.clone());
+                                    }
+
                                     let scroll_offset =
                                         self.clamp_scroll_position(bounds, &style, window, cx);
                                     let result = window
@@ -3537,12 +3549,21 @@ impl Interactivity {
                         pending_mouse_down.borrow().is_none() && hitbox.is_hovered(window)
                     }
                 });
+                let check_is_covered = Rc::new({
+                    let hitbox = hitbox.clone();
+                    let latest = element_state.tooltip_hitbox.clone();
+                    move |window: &Window| {
+                        let latest = latest.as_ref().and_then(|latest| latest.borrow().clone());
+                        is_covered(latest.as_ref().unwrap_or(&hitbox), window)
+                    }
+                });
                 register_tooltip_mouse_handlers(
                     &active_tooltip,
                     self.tooltip_id,
                     build_tooltip,
                     check_is_hovered,
                     check_is_hovered_during_prepaint,
+                    check_is_covered,
                     long_press_tooltip_active,
                     self.tooltip_show_delay,
                     window,
@@ -3972,6 +3993,9 @@ pub struct InteractiveElementState {
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
+    /// The element's hitbox from its latest paint. A pending tooltip checks whether something
+    /// covers it, since the hitbox it was scheduled with is gone from later frames.
+    tooltip_hitbox: Option<Rc<RefCell<Option<Hitbox>>>>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
 }
 
@@ -4122,11 +4146,20 @@ impl ElementTooltip {
                     })
             }
         });
-        let check_is_hovered = Rc::new(move |window: &Window| {
+        let check_is_hovered = Rc::new({
+            let painted = painted.clone();
+            move |window: &Window| {
+                painted
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|hitbox| hitbox.is_hovered(window))
+            }
+        });
+        let check_is_covered = Rc::new(move |window: &Window| {
             painted
                 .borrow()
                 .as_ref()
-                .is_some_and(|hitbox| hitbox.is_hovered(window))
+                .is_some_and(|hitbox| is_covered(hitbox, window))
         });
         register_tooltip_mouse_handlers(
             &self.active,
@@ -4134,11 +4167,28 @@ impl ElementTooltip {
             build_tooltip,
             check_is_hovered,
             check_is_hovered_during_prepaint,
+            check_is_covered,
             self.long_press.clone(),
             delay,
             window,
         );
     }
+}
+
+/// Whether something in the frame drawn last covers `hitbox` where the pointer rests on it.
+/// A hitbox missing from that frame counts as uncovered, since nothing tells what lies over it.
+pub(crate) fn is_covered(hitbox: &Hitbox, window: &Window) -> bool {
+    let Some(drawn) = window
+        .rendered_frame
+        .hitboxes
+        .iter()
+        .rev()
+        .find(|drawn| drawn.id == hitbox.id)
+    else {
+        return false;
+    };
+    drawn.bounds.contains(&window.mouse_position())
+        && !hitbox.id.is_hovered_ignoring_last_input(window)
 }
 
 pub(crate) fn set_tooltip_on_window(
@@ -4160,6 +4210,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
     build_tooltip: Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
     check_is_hovered: Rc<dyn Fn(&Window) -> bool>,
     check_is_hovered_during_prepaint: Rc<dyn Fn(&Window) -> bool>,
+    check_is_covered: Rc<dyn Fn(&Window) -> bool>,
     long_press_tooltip_active: Rc<Cell<bool>>,
     show_delay: Option<Duration>,
     window: &mut Window,
@@ -4178,6 +4229,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
                 &build_tooltip,
                 &check_is_hovered,
                 &check_is_hovered_during_prepaint,
+                &check_is_covered,
                 tooltip_id,
                 current_view,
                 phase,
@@ -4261,6 +4313,7 @@ fn handle_tooltip_mouse_move(
     build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
     check_is_hovered: &Rc<dyn Fn(&Window) -> bool>,
     check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
+    check_is_covered: &Rc<dyn Fn(&Window) -> bool>,
     tooltip_id: Option<TooltipId>,
     current_view: EntityId,
     phase: DispatchPhase,
@@ -4328,12 +4381,19 @@ fn handle_tooltip_mouse_move(
                 let weak_active_tooltip = Rc::downgrade(active_tooltip);
                 let build_tooltip = build_tooltip.clone();
                 let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
+                let check_is_covered = check_is_covered.clone();
                 async move |cx| {
                     cx.background_executor().timer(show_delay).await;
                     let Some(active_tooltip) = weak_active_tooltip.upgrade() else {
                         return;
                     };
                     cx.update(|window, cx| {
+                        // A click under a resting pointer can open something over the element
+                        // before the delay runs out, and no mouse move cancels the show then.
+                        if check_is_covered(window) {
+                            active_tooltip.borrow_mut().take();
+                            return;
+                        }
                         show_tooltip(
                             &active_tooltip,
                             &build_tooltip,
@@ -5399,6 +5459,10 @@ mod tests {
     struct TooltipOwner {
         captured_active_tooltip: CapturedActiveTooltip,
         show_delay_override: Option<Duration>,
+        /// Lays an element over the whole window that takes the pointer from the target.
+        covered: bool,
+        /// How many tooltip views the target has built, including ones dropped before a frame.
+        built: Rc<Cell<usize>>,
     }
 
     impl Render for TooltipOwner {
@@ -5411,11 +5475,20 @@ mod tests {
                             .id("target")
                             .w(px(50.))
                             .h(px(50.))
-                            .tooltip(|_, cx| cx.new(|_| TestTooltipView).into())
+                            .tooltip({
+                                let built = self.built.clone();
+                                move |_, cx| {
+                                    built.set(built.get() + 1);
+                                    cx.new(|_| TestTooltipView).into()
+                                }
+                            })
                             .when_some(self.show_delay_override, |this, delay| {
                                 this.tooltip_show_delay(delay)
                             }),
                     )
+                    .when(self.covered, |parent| {
+                        parent.child(div().absolute().inset_0().occlude())
+                    })
                     .into_any_element(),
                 captured_active_tooltip: self.captured_active_tooltip.clone(),
             }
@@ -5585,6 +5658,8 @@ mod tests {
             move |_, _| TooltipOwner {
                 captured_active_tooltip,
                 show_delay_override,
+                covered: false,
+                built: Rc::default(),
             }
         });
         let any_window = window.into();
@@ -5675,6 +5750,88 @@ mod tests {
         drop(active_tooltip);
 
         assert!(weak_active_tooltip.upgrade().is_none());
+    }
+
+    #[test]
+    fn pending_text_tooltip_checks_the_latest_frame() {
+        struct TextOwner {
+            covered: bool,
+            built: Rc<Cell<usize>>,
+        }
+
+        impl Render for TextOwner {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let built = self.built.clone();
+                let text =
+                    crate::InteractiveText::new("text", crate::StyledText::new("hover here"))
+                        .tooltip(move |_, _, cx| {
+                            built.set(built.get() + 1);
+                            Some(cx.new(|_| TestTooltipView).into())
+                        });
+                div().size_full().child(text).when(self.covered, |parent| {
+                    parent.child(div().absolute().inset_0().occlude())
+                })
+            }
+        }
+
+        for covered in [false, true] {
+            let mut app = TestAppContext::single();
+            let built = Rc::new(Cell::new(0));
+            let window = app.add_window({
+                let built = built.clone();
+                move |_, _| TextOwner {
+                    covered: false,
+                    built,
+                }
+            });
+            app.update_window(window.into(), |root, window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(5.), px(5.)),
+                        modifiers: Default::default(),
+                        pressed_button: None,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                root.downcast::<TextOwner>()
+                    .unwrap()
+                    .update(cx, |owner, _| owner.covered = covered);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            app.dispatcher.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            app.run_until_parked();
+            assert_eq!(built.get(), usize::from(!covered), "covered: {covered}");
+        }
+    }
+
+    #[test]
+    fn pending_tooltip_does_not_show_once_something_covers_its_target() {
+        let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
+        let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
+        let active_tooltip = weak_active_tooltip.upgrade().unwrap();
+        assert!(matches!(
+            active_tooltip.borrow().as_ref(),
+            Some(ActiveTooltip::WaitingForShow { .. })
+        ));
+
+        let built = test_app
+            .update_window(any_window, |root_view, window, cx| {
+                let owner = root_view.downcast::<TooltipOwner>().unwrap();
+                owner.update(cx, |owner, _| owner.covered = true);
+                window.draw(cx).clear(cx);
+                owner.read(cx).built.clone()
+            })
+            .unwrap();
+        test_app
+            .dispatcher
+            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.run_until_parked();
+
+        assert_eq!(built.get(), 0);
+        assert!(active_tooltip.borrow().is_none());
     }
 
     #[test]

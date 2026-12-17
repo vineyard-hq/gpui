@@ -3,7 +3,7 @@ use crate::{
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayerFilter, LayoutId,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
     TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
-    WrappedLineLayout, px, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    WrappedLineLayout, is_covered, px, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -1139,6 +1139,8 @@ pub struct InteractiveTextState {
     mouse_down_index: Rc<Cell<Option<usize>>>,
     hovered_index: Rc<Cell<Option<usize>>>,
     active_tooltip: Rc<RefCell<Option<ActiveTooltip>>>,
+    /// A delayed tooltip needs the latest hitbox because its id changes on redraw.
+    tooltip_hitbox: Option<Rc<RefCell<Hitbox>>>,
     long_press_tooltip_active: Rc<Cell<bool>>,
 }
 
@@ -1275,7 +1277,7 @@ impl Element for InteractiveText {
         window.with_element_state::<InteractiveTextState, _>(
             global_id.unwrap(),
             |interactive_state, window| {
-                let interactive_state = interactive_state.unwrap_or_default();
+                let mut interactive_state = interactive_state.unwrap_or_default();
                 if let Some(click_listener) = self.click_listener.take() {
                     let mouse_position = window.mouse_position();
                     if let Ok(ix) = text_layout.index_for_position(mouse_position)
@@ -1408,12 +1410,21 @@ impl Element for InteractiveText {
                         }
                     });
 
+                    let latest = interactive_state
+                        .tooltip_hitbox
+                        .get_or_insert_with(|| Rc::new(RefCell::new(hitbox.clone())))
+                        .clone();
+                    *latest.borrow_mut() = hitbox.clone();
+                    let check_is_covered =
+                        Rc::new(move |window: &Window| is_covered(&latest.borrow(), window));
+
                     register_tooltip_mouse_handlers(
                         &active_tooltip,
                         self.tooltip_id,
                         build_tooltip,
                         check_is_hovered,
                         check_is_hovered_during_prepaint,
+                        check_is_covered,
                         interactive_state.long_press_tooltip_active.clone(),
                         None,
                         window,
