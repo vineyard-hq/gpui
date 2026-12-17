@@ -1453,6 +1453,14 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// that element keeps the focus (a text field keeps its caret and its value) while assistive
     /// technology announces this one as the item in focus.
     ///
+    /// Assistive technology then treats this element as the focused one. On Windows, UI
+    /// Automation raises its focus-changed event for it and reports keyboard focus on it, and on
+    /// macOS it becomes the focused element; on both, the focused element still raises its value,
+    /// text and text selection changes. On Linux, AT-SPI reports it focused too, and while the
+    /// claim holds it sends no caret or selection events for a focused element that exposes text
+    /// runs. So on a text field, claim only while the arrow keys move through the choices and
+    /// drop the claim on the next text input, which keeps typing audible everywhere.
+    ///
     /// Both elements need an id and a [`role`][Self::role] to have nodes. The claim is ignored
     /// when the element tracking `focus` is not the focused node this frame, and when this
     /// element is not drawn. Set it on at most one element per focus handle each frame; the last
