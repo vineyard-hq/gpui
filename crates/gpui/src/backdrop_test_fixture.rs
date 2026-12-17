@@ -71,6 +71,10 @@ pub fn cases() -> Vec<Case> {
     cases.push(overscan());
     cases.push(tinted_backdrop());
     cases.push(saturated_backdrop());
+    cases.push(backdrop_beside_what_it_reaches());
+    cases.push(flat_veil("flat_veil_dark", 11, 1.));
+    cases.push(flat_veil("flat_veil_light", 250, 1.));
+    cases.push(flat_veil("flat_veil_clear", 11, 0.9));
     cases
 }
 
@@ -513,6 +517,71 @@ fn saturated_backdrop() -> Case {
             &format!("more saturated than the {red}, {green} above it"),
             |[r, g, ..]| r >= red && r > 245 && g.saturating_add(15) < green,
         )
+    })
+}
+
+/// A haze of two strips over a black page, the lower one over a white image on a card and the
+/// upper one ending just above them. The card covers a path, so it and the image draw at a later
+/// order than the page. The upper strip lies over nothing but the page and could blur before
+/// them, yet its blur reaches the image and has to glow with it rather than stop dead at the
+/// image's top edge.
+fn backdrop_beside_what_it_reaches() -> Case {
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(frame(), BLACK));
+    scene.insert_primitive(polygon(
+        &[(0., 32.), (64., 32.), (64., 64.), (0., 64.)],
+        BLACK,
+    ));
+    scene.insert_primitive(quad(rect(0., 32., 64., 32.), BLACK));
+    scene.insert_primitive(quad(rect(16., 36., 32., 28.), WHITE));
+    scene.insert_primitive(backdrop(rect(0., 16., 64., 16.), 4., frame()));
+    scene.insert_primitive(backdrop(rect(0., 32., 64., 16.), 4., frame()));
+    scene.finish();
+    Case::new("backdrop_beside_what_it_reaches", scene, |image| {
+        expect(image, 32, 31, "the glow of the image below", |[r, ..]| {
+            r > 15
+        })?;
+        expect(image, 32, 44, "the image blurred", |[r, ..]| r > 200)?;
+        expect_color(image, 32, 4, BLACK)
+    })
+}
+
+/// A veil of 64 strips fading out down the top of a flat page with a steep ramp
+/// (`1 - (1 - t)^2.5`), each strip blurring by 1.25 device pixels, like the header of a settings
+/// page at 125%. Blurring a flat colour gives back the same colour, so every row must match the
+/// page below the veil exactly. Mixing in two draws rounded twice and left rows a level off.
+fn flat_veil(name: &str, level: u8, alpha: f32) -> Case {
+    const BAND: f32 = 56.;
+    let gray = f32::from(level) / 255.;
+    let page = Hsla::from(gpui::Rgba {
+        r: gray,
+        g: gray,
+        b: gray,
+        a: alpha,
+    });
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad(frame(), page));
+    let edges: Vec<f32> = (0..=64)
+        .map(|strip| (BAND * strip as f32 / 64.).round())
+        .collect();
+    for span in edges.windows(2).filter(|span| span[1] > span[0]) {
+        let held = 1. - (span[0] + span[1]) / 2. / BAND;
+        scene.insert_primitive(Backdrop {
+            opacity: 1. - (1. - held).powf(2.5),
+            ..backdrop(rect(0., span[0], SIDE, span[1] - span[0]), 1.25, frame())
+        });
+    }
+    scene.finish();
+    Case::new(name, scene, |image| {
+        let page = image.get_pixel(32, 60).0;
+        let off: Vec<_> = (0..BAND as u32)
+            .filter(|&y| image.get_pixel(32, y).0 != page)
+            .map(|y| (y, image.get_pixel(32, y).0))
+            .collect();
+        match off.is_empty() {
+            true => Ok(()),
+            false => Err(format!("rows off the page's {page:?}: {off:?}")),
+        }
     })
 }
 
