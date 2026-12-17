@@ -116,7 +116,8 @@ struct Scratch {
 /// One of the offscreen targets filters draw through.
 #[derive(Clone, Copy)]
 enum FilterTarget {
-    /// The accumulated background of all open layers before a backdrop samples it.
+    /// The accumulated background of all open layers before a backdrop samples it, then the
+    /// layer pixels under a backdrop batch drawn inside a layer.
     Backdrop,
     /// The frame itself, drawn offscreen so a backdrop can sample what lies under it.
     Frame,
