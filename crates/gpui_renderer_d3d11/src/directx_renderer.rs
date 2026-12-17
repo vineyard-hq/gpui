@@ -101,7 +101,7 @@ struct DirectXResources {
 /// A texture the renderer can both draw into and sample from.
 #[derive(Clone)]
 struct RenderTexture {
-    _texture: ID3D11Texture2D,
+    texture: ID3D11Texture2D,
     view: Option<ID3D11RenderTargetView>,
     source: Option<ID3D11ShaderResourceView>,
 }
@@ -125,7 +125,7 @@ enum FilterTarget {
     /// One blur level, the frame's size halved as many times as its index and rounded up, so the
     /// last texel of a level can hang past the frame's edge. Level zero holds a finished blur.
     Level(usize),
-    /// Where a gaussian keeps its pass across before the pass down.
+    /// Holds the horizontal gaussian pass, then the frame pixels under a backdrop batch.
     Scratch,
     /// Where the gaussian at the deepest level of a pyramid keeps its pass across, at that
     /// level's size.
@@ -970,10 +970,9 @@ impl D3D11Renderer {
         Ok(target.source)
     }
 
-    /// Blurs the frame within `clip`, the union of what each backdrop's mask leaves visible,
-    /// grown by the kernel inside `blur_source`, and mixes the batch into it. A backdrop samples
-    /// only where it is drawn, so nothing outside the union is worth blurring, and a batch
-    /// with nothing on screen draws nothing.
+    /// Blurs the frame within `clip`, the union of the batch's backdrops grown by the kernel
+    /// inside `blur_source`, and draws the batch over it. A backdrop samples only within its
+    /// own bounds, so nothing outside the union is worth blurring.
     fn draw_backdrops(
         &mut self,
         first: usize,
@@ -983,16 +982,20 @@ impl D3D11Renderer {
         mirrored: bool,
         stack: &[usize],
     ) -> Result<()> {
-        if self.scissor(clip, 1)?.is_none() {
+        let Some(region) = self.scissor(clip, 1)? else {
             return Ok(());
-        }
+        };
         let reach = clip.dilate(BlurPasses::for_sigma(sigma).source_margin());
         let frame = self.backdrop_source(stack.len(), Some(reach))?;
         let blurred = self.blur_source(frame, None, sigma, Some(clip), None)?;
+        let under = self.copy_under(stack.len(), region)?;
         self.resume_target(stack, mirrored)?;
 
         let (_, device_context, sampler, batch_params) = self.pipeline_handles()?;
-        self.pipelines.backdrop_pipeline.draw_range_with_texture(
+        unsafe {
+            device_context.PSSetShaderResources(2, Some(slice::from_ref(&under)));
+        }
+        let drawn = self.pipelines.backdrop_pipeline.draw_range_with_texture(
             &device_context,
             None,
             slice::from_ref(&blurred),
@@ -1000,7 +1003,49 @@ impl D3D11Renderer {
             slice::from_ref(&Some(sampler)),
             first as u32,
             count as u32,
-        )
+        );
+        // The next batch may draw into the same texture.
+        unsafe {
+            device_context.PSSetShaderResources(2, Some(&[None]));
+        }
+        drawn
+    }
+
+    /// Saves the pixels under the batch in a target the blur has finished reading.
+    fn copy_under(
+        &mut self,
+        depth: usize,
+        [left, top, width, height]: [u32; 4],
+    ) -> Result<Option<ID3D11ShaderResourceView>> {
+        let (drawn, spare) = match depth.checked_sub(1) {
+            Some(level) => (FilterTarget::Layer(level), FilterTarget::Backdrop),
+            None => (FilterTarget::Frame, FilterTarget::Scratch),
+        };
+        let into = self.filter_target(spare)?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let from = &resources.filters.get(drawn)?.texture;
+        let region = D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right: left + width,
+            bottom: top + height,
+            back: 1,
+        };
+        let devices = self.devices.as_ref().context("devices missing")?;
+        unsafe {
+            devices.device_context.CopySubresourceRegion(
+                &into.texture,
+                0,
+                left,
+                top,
+                0,
+                from,
+                0,
+                Some(&region),
+            );
+        }
+        Ok(into.source)
     }
 
     /// Points the pipeline back at what the frame is drawn into, offscreen or not.
@@ -2005,7 +2050,7 @@ impl DirectXRenderPipelines {
             "backdrop_pipeline",
             ShaderModule::Backdrop,
             16,
-            create_blend_state_backdrop(device)?,
+            create_blend_state_opaque(device)?,
         )?;
         let gaussian_pipeline = PipelineState::new(
             device,
@@ -2892,28 +2937,6 @@ fn create_blend_state_premultiplied(device: &ID3D11Device) -> Result<ID3D11Blend
     }
 }
 
-/// Mixes a backdrop into what it covers in one blend, `dst = src0 + dst * (1 - src1.a)`, with
-/// `src0` the blurred copy already scaled by the mix amount and `src1.a` that amount. Colour and
-/// alpha mix alike, so a see-through window stays as clear as it was. A punch draw and an
-/// additive draw would each round to the 8-bit target and leave lines across a flat colour.
-#[inline]
-fn create_blend_state_backdrop(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-    let mut desc = D3D11_BLEND_DESC::default();
-    desc.RenderTarget[0].BlendEnable = true.into();
-    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC1_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC1_ALPHA;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
-    unsafe {
-        let mut state = None;
-        device.CreateBlendState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
-    }
-}
-
 /// Blur and blit passes own every pixel they touch.
 #[inline]
 fn create_blend_state_opaque(device: &ID3D11Device) -> Result<ID3D11BlendState> {
@@ -2963,7 +2986,7 @@ fn create_render_texture(device: &ID3D11Device, width: u32, height: u32) -> Resu
     }
 
     Ok(RenderTexture {
-        _texture: texture,
+        texture,
         view,
         source,
     })
@@ -3399,24 +3422,8 @@ fn with_test_renderer<T>(f: impl FnOnce(&mut D3D11Renderer) -> Result<T>) -> Res
 fn render_fixture_cases() -> anyhow::Result<()> {
     with_test_renderer(|renderer| {
         // The DirectX renderer ignores `Scene::overscan`, so a backdrop at the right or bottom
-        // edge blurs only what lies inside the window. Microsoft's own adapters (WARP and the
-        // Basic Render Driver, vendor 0x1414) blend into an 8-bit target one rounded product at
-        // a time, so even a single dual-source mix leaves a veil over a flat page a level off in
-        // places there.
-        let devices = renderer.devices.as_ref().context("devices missing")?;
-        let adapter = unsafe { devices.adapter.GetDesc1() }?;
-        eprintln!(
-            "adapter {:#x}: {}",
-            adapter.VendorId,
-            String::from_utf16_lossy(&adapter.Description).trim_end_matches('\0')
-        );
-        let known_failures: &[&str] = match adapter.VendorId == 0x1414
-            || adapter.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
-        {
-            true => &["overscan", "flat_veil_light", "flat_veil_clear"],
-            false => &["overscan"],
-        };
-        render_fixture::run("", known_failures, |scene, size| {
+        // edge blurs only what lies inside the window.
+        render_fixture::run("", &["overscan"], |scene, size| {
             renderer.resize(size);
             renderer.render_to_image(scene, WindowBackgroundAppearance::Opaque)
         })
@@ -3426,6 +3433,8 @@ fn render_fixture_cases() -> anyhow::Result<()> {
 #[cfg(test)]
 mod backdrop_mix {
     use super::*;
+
+    const DARK_PAGE: u32 = 0x0b0b0b;
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
         Bounds::new(
@@ -3465,6 +3474,25 @@ mod backdrop_mix {
         }
     }
 
+    /// 64 whole-pixel strips with a steep opacity ramp (`1 - (1 - t)^2.5`).
+    fn steep_veil(band: f32, width: f32, blur: f32, mask: Bounds<ScaledPixels>) -> Vec<Backdrop> {
+        let edges: Vec<f32> = (0..=64).map(|i| (band * i as f32 / 64.).round()).collect();
+        edges
+            .windows(2)
+            .filter(|span| span[1] > span[0])
+            .map(|span| {
+                let held = 1. - (span[0] + (span[1] - span[0]) / 2.) / band;
+                let opacity = 1. - (1. - held).powf(2.5);
+                backdrop(
+                    rect(0., span[0], width, span[1] - span[0]),
+                    blur,
+                    opacity,
+                    mask,
+                )
+            })
+            .collect()
+    }
+
     fn scene(
         under: impl IntoIterator<Item = Quad>,
         backdrops: impl IntoIterator<Item = Backdrop>,
@@ -3492,6 +3520,48 @@ mod backdrop_mix {
                 })
                 .collect()
         })
+    }
+
+    fn off_rows(image: &image::RgbaImage, x: u32, expected: [u8; 4]) -> Vec<(u32, [u8; 4])> {
+        (0..image.height())
+            .map(|y| (y, image.get_pixel(x, y).0))
+            .filter(|(_, pixel)| *pixel != expected)
+            .collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn flat_colour_veil_leaves_pixels_unchanged() -> Result<()> {
+        let (width, band) = (48., 125.);
+        let full = rect(0., 0., width, band + 40.);
+        let frame = size(
+            DevicePixels(width as i32),
+            DevicePixels((band + 40.) as i32),
+        );
+        let mut names = Vec::new();
+        let mut drawn = Vec::new();
+        for (alpha, appearance) in [
+            (1., WindowBackgroundAppearance::Opaque),
+            (0.9, WindowBackgroundAppearance::Transparent),
+        ] {
+            let page: Hsla = rgb(DARK_PAGE).into();
+            for blur in [1.25, 0.] {
+                names.push(format!("alpha_{alpha}_blur_{blur}"));
+                let hazy = scene(
+                    [quad(full, page.opacity(alpha))],
+                    steep_veil(band, width, blur, full),
+                );
+                let plain = scene([quad(full, page.opacity(alpha))], []);
+                drawn.push((hazy, frame, appearance));
+                drawn.push((plain, frame, appearance));
+            }
+        }
+        let images = render(&drawn)?;
+        for (index, name) in names.iter().enumerate() {
+            let plain = images[index * 2 + 1].get_pixel(24, 4).0;
+            let off = off_rows(&images[index * 2], 24, plain);
+            anyhow::ensure!(off.is_empty(), "{name}: page {plain:?}, rows off {off:?}");
+        }
+        Ok(())
     }
 
     #[::core::prelude::v1::test]
