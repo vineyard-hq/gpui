@@ -5966,7 +5966,7 @@ impl WgpuHeadlessRenderer {
 
     /// A renderer that draws as it would for a surface compositing premultiplied colours, the
     /// mode a transparent window takes, so tests can cover both of the shaders' alpha paths.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn new_premultiplied() -> anyhow::Result<Self> {
         Self::with_alpha_mode(wgpu::CompositeAlphaMode::PreMultiplied)
     }
