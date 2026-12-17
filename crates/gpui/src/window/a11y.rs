@@ -154,6 +154,11 @@ enum FocusRecord {
         node: NodeId,
         focused_ancestor: Option<u32>,
     },
+    /// A claim of the active descendant of whichever node tracks `owner`, wherever it sits.
+    ActiveDescendantOf {
+        node: NodeId,
+        owner: FocusId,
+    },
 }
 
 /// What one frame's accessibility tree took from its elements, kept with the frame so that a
@@ -225,6 +230,9 @@ pub(crate) struct A11y {
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
     /// The focus calls of this frame in order, handed to the frame by [`Self::end_frame`].
     focus_log: Vec<FocusRecord>,
+    /// This frame's claims to be the active descendant of the node tracking a focus handle,
+    /// resolved against the focused node once the frame is built.
+    claims_of: Vec<(NodeId, FocusId)>,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
@@ -253,6 +261,7 @@ impl A11y {
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
             focus_log: Vec::new(),
+            claims_of: Vec::new(),
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
@@ -374,6 +383,45 @@ impl A11y {
         }
     }
 
+    /// Records `node_id` as the active descendant of the node that tracks `owner`, wherever that
+    /// node sits in the tree. The claim holds only if that node is the focused one when the frame
+    /// ends, and it is written as AccessKit's `active_descendant` on the focused node itself.
+    pub(crate) fn set_active_descendant_of(&mut self, node_id: NodeId, owner: FocusId) {
+        self.focus_log.push(FocusRecord::ActiveDescendantOf {
+            node: node_id,
+            owner,
+        });
+        self.claims_of.push((node_id, owner));
+    }
+
+    /// The focused node and the node claiming to be its active descendant through
+    /// [`Self::set_active_descendant_of`], when the focused node has a node in the tree and no
+    /// enclosed node claimed it the older way. The last claim wins.
+    fn active_descendant_of_focus(&self) -> Option<(NodeId, NodeId)> {
+        if self.nodes.active_descendant.is_some() {
+            return None;
+        }
+        let focused = self.nodes.focus?;
+        let owner = self.focus_ids.get(&focused)?;
+        let mut claims = self
+            .claims_of
+            .iter()
+            .filter(|(node, claimed)| claimed == owner && *node != focused)
+            .map(|(node, _)| *node)
+            .filter(|node| self.nodes.has_node(*node));
+        let mut claimant = claims.next()?;
+        for other in claims {
+            if other != claimant {
+                log::warn!(
+                    "a11y: several nodes claimed the active descendant of {focused:?} this frame; \
+                     using last-wins ({other:?})"
+                );
+                claimant = other;
+            }
+        }
+        Some((focused, claimant))
+    }
+
     /// Adds again what a cached view added to the tree last frame: the run `nodes` of
     /// `rendered`'s nodes, attached to the node now on top of the stack, and the run `focus` of
     /// its focus calls. When the view moved, `shift` moves every node's bounds along.
@@ -449,6 +497,9 @@ impl A11y {
                     };
                     self.claim_active_descendant(node, focused_ancestor);
                 }
+                FocusRecord::ActiveDescendantOf { node, owner } => {
+                    self.set_active_descendant_of(node, owner)
+                }
             }
         }
     }
@@ -458,6 +509,7 @@ impl A11y {
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.focus_log.clear();
+        self.claims_of.clear();
         self.nodes.begin_frame(self.window_title.as_ref());
     }
 
@@ -469,11 +521,14 @@ impl A11y {
         frame: debug::FrameDebugInfo,
         next_frame: &mut A11yFrame,
     ) -> TreeUpdate {
-        let update = self.nodes.finalize();
+        let named = self.active_descendant_of_focus();
+        let update = self.nodes.finalize(named);
         self.debug.capture(
             &update,
             self.nodes.focus,
-            self.nodes.active_descendant,
+            self.nodes
+                .active_descendant
+                .or(named.map(|(_, claimant)| claimant)),
             self.window_title.as_ref(),
             frame,
         );
@@ -771,7 +826,9 @@ impl A11yNodeBuilder {
         self.focus = Some(id);
     }
 
-    fn finalize(&mut self) -> TreeUpdate {
+    /// Builds the update. `named` is a focused node and the node it reports as its active
+    /// descendant, written on the focused node while the update keeps that node focused.
+    fn finalize(&mut self, named: Option<(NodeId, NodeId)>) -> TreeUpdate {
         // Stack should contain only the root node
         debug_assert_eq!(self.ids_stack.len(), 1);
         debug_assert_eq!(self.ids_stack[0], ROOT_NODE_ID);
@@ -811,7 +868,12 @@ impl A11yNodeBuilder {
             _ => self.focus.unwrap_or(ROOT_NODE_ID),
         };
 
-        let nodes = live_settings_kept_to_their_nodes(&self.all_nodes);
+        let mut nodes = live_settings_kept_to_their_nodes(&self.all_nodes);
+        if let Some((focused, claimant)) = named
+            && let Some((_, node)) = nodes.iter_mut().find(|(id, _)| *id == focused)
+        {
+            node.set_active_descendant(claimant);
+        }
         let update = TreeUpdate {
             nodes,
             tree: Some(accesskit::Tree::new(ROOT_NODE_ID)),
@@ -963,7 +1025,7 @@ mod tests {
         builder.pop(); // region
         assert!(builder.push_leaf(inside, labelled(None)));
         builder.pop(); // outside
-        let update = builder.finalize();
+        let update = builder.finalize(None);
 
         let live = |id: NodeId| {
             update
@@ -1112,7 +1174,7 @@ mod tests {
 
         builder.pop(); // item
         builder.pop(); // container
-        let update = builder.finalize();
+        let update = builder.finalize(None);
         assert_eq!(update.focus, item);
     }
 
@@ -1136,7 +1198,7 @@ mod tests {
         builder.pop(); // item
         builder.pop(); // group
         builder.pop(); // container
-        let update = builder.finalize();
+        let update = builder.finalize(None);
         assert_eq!(update.focus, item);
     }
 
@@ -1163,7 +1225,7 @@ mod tests {
         builder.pop(); // other_item
         builder.pop(); // other_container
 
-        let update = builder.finalize();
+        let update = builder.finalize(None);
         assert_eq!(update.focus, focused_leaf);
     }
 
@@ -1182,7 +1244,7 @@ mod tests {
         builder.pop();
         builder.pop();
 
-        let update = builder.finalize();
+        let update = builder.finalize(None);
         assert_eq!(update.focus, ROOT_NODE_ID);
     }
 
@@ -1195,7 +1257,7 @@ mod tests {
         builder.set_focus(focused);
         builder.pop();
 
-        let update = builder.finalize();
+        let update = builder.finalize(None);
         assert_eq!(update.focus, focused);
     }
 

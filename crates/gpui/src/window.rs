@@ -784,10 +784,42 @@ pub(crate) struct CursorStyleRequest {
     pub(crate) style: CursorStyle,
 }
 
-#[derive(Default, Eq, PartialEq)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub(crate) struct HitTest {
     pub(crate) ids: SmallVec<[HitboxId; 8]>,
     pub(crate) hover_hitbox_count: usize,
+    /// Whether the test stopped at a [`HitboxBehavior::BlockMouseExceptRightPress`] hitbox, so a
+    /// right press reaches further.
+    pub(crate) stopped_before_right_press: bool,
+}
+
+/// Holds a window's press-through hit test for one mouse dispatch. Entering clears it, so a
+/// dispatch nested in a listener starts from the plain hit test, and dropping puts back what was
+/// there before, also while unwinding from a panicking listener.
+struct PressThroughScope {
+    slot: Rc<RefCell<Option<HitTest>>>,
+    previous: Option<HitTest>,
+}
+
+impl PressThroughScope {
+    fn enter(slot: &Rc<RefCell<Option<HitTest>>>) -> Self {
+        let previous = slot.borrow_mut().take();
+        Self {
+            slot: slot.clone(),
+            previous,
+        }
+    }
+
+    /// Makes `through` the hit test listeners check until the scope ends.
+    fn install(&self, through: HitTest) {
+        *self.slot.borrow_mut() = Some(through);
+    }
+}
+
+impl Drop for PressThroughScope {
+    fn drop(&mut self) {
+        *self.slot.borrow_mut() = self.previous.take();
+    }
 }
 
 /// A type of window control area that corresponds to the platform window.
@@ -849,6 +881,9 @@ impl HitboxId {
     }
 
     fn hit_test(self, window: &Window) -> bool {
+        if let Some(through) = window.press_through.borrow().as_ref() {
+            return through.ids[..through.hover_hitbox_count].contains(&self);
+        }
         let hit_test = &window.mouse_hit_test;
         for id in hit_test.ids.iter().take(hit_test.hover_hitbox_count) {
             if self == *id {
@@ -986,6 +1021,23 @@ pub enum HitboxBehavior {
     /// inconsistent UI where clicks and moves interact with elements that are not considered to
     /// be hovered.
     BlockMouseExceptScroll,
+
+    /// Behaves as [`HitboxBehavior::BlockMouse`] for everything but a right-button
+    /// [`MouseDownEvent`]: hover, cursor styles, tooltips, scrolling and every other press stop
+    /// here. A right press also reaches the hitboxes behind this one, down to the next hitbox
+    /// that blocks the mouse, so an element under a dismiss layer can open its own context menu
+    /// with the same press that dismisses the layer. This flag is set by
+    /// [`InteractiveElement::occlude_except_right_press`].
+    ///
+    /// The capture phase of that press sees the hitboxes as `BlockMouse` would. The hitboxes
+    /// behind this one count as hovered from the bubble phase on, which runs front to back, so a
+    /// bubble-phase handler on this hitbox runs before any handler behind it and can stop the
+    /// press with `cx.stop_propagation()`. The matching right [`MouseUpEvent`] reaches the same
+    /// hitboxes the press did, as well as whatever lies under the pointer through the layer then,
+    /// so an element that took the press sees it end while the layer is still there. Hover goes
+    /// back to stopping here once each of them has been dispatched, and a dispatch nested in one
+    /// of their listeners sees the plain hit test.
+    BlockMouseExceptRightPress,
 }
 
 /// An identifier for a tooltip.
@@ -1222,6 +1274,12 @@ impl Frame {
     }
 
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
+        self.hit_test_for(position, false)
+    }
+
+    /// The hitboxes at `position`, front to back. With `right_press`, a
+    /// [`HitboxBehavior::BlockMouseExceptRightPress`] hitbox lets the test go on behind it.
+    pub(crate) fn hit_test_for(&self, position: Point<Pixels>, right_press: bool) -> HitTest {
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
         for hitbox in self.hitboxes.iter().rev() {
@@ -1235,6 +1293,10 @@ impl Frame {
                     set_hover_hitbox_count = true;
                 }
                 if hitbox.behavior == HitboxBehavior::BlockMouse {
+                    break;
+                }
+                if hitbox.behavior == HitboxBehavior::BlockMouseExceptRightPress && !right_press {
+                    hit_test.stopped_before_right_press = true;
                     break;
                 }
             }
@@ -1402,6 +1464,13 @@ pub struct Window {
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     captured_hitbox: Option<HitboxId>,
+    /// The hit test the bubble-phase listeners of a right press or release that goes through a
+    /// [`HitboxBehavior::BlockMouseExceptRightPress`] layer check in place of
+    /// `mouse_hit_test`. Set only for the one dispatch, through [`PressThroughScope`].
+    press_through: Rc<RefCell<Option<HitTest>>>,
+    /// The hitboxes the last right press reached through such a layer, which its release reaches
+    /// too, so whatever took the press also sees it end.
+    right_press_targets: Option<SmallVec<[HitboxId; 8]>>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
@@ -2640,6 +2709,8 @@ impl Window {
             client_inset: None,
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
+            press_through: Rc::default(),
+            right_press_targets: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
             #[cfg(feature = "profiler")]
@@ -2954,6 +3025,24 @@ impl Window {
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
             self.focus(&handle, cx)
         }
+    }
+
+    /// The tab stops of the last drawn frame, in the order repeated calls to [`Self::focus_next`]
+    /// visit them starting with nothing focused, each focus handle once.
+    ///
+    /// It changes nothing: no focus moves and no listener runs. It reflects the frame on screen,
+    /// so a stop drawn for the first time since appears only after the next frame.
+    pub fn tab_order(&self) -> Vec<FocusHandle> {
+        self.rendered_frame.tab_stops.order()
+    }
+
+    /// The key contexts the element tracking `focus` was drawn under in the last drawn frame,
+    /// from the window inward, as [`Self::context_stack`] gives them for the focused element.
+    /// `None` when that frame did not draw it. Together with [`Self::tab_order`] this tells which
+    /// part of the window, as marked by a key context, each tab stop lies in without moving the
+    /// focus.
+    pub fn key_contexts_of(&self, focus: &FocusHandle) -> Option<Vec<KeyContext>> {
+        self.context_stack_for_focus_handle(focus)
     }
 
     /// Accessor for the text system.
@@ -7875,6 +7964,41 @@ impl Window {
         });
     }
 
+    /// The hit test the bubble phase of `event` checks when it is a right press that goes through
+    /// a [`HitboxBehavior::BlockMouseExceptRightPress`] layer, or the release of one. A release
+    /// reaches what the press reached as well as what lies under the pointer now, so an element
+    /// that took the press sees it end even while the layer is still there.
+    fn right_press_through(&mut self, event: &dyn Any) -> Option<HitTest> {
+        let position = self.mouse_position();
+        if let Some(down) = event.downcast_ref::<crate::MouseDownEvent>() {
+            if down.button != MouseButton::Right {
+                return None;
+            }
+            let through = self
+                .mouse_hit_test
+                .stopped_before_right_press
+                .then(|| self.rendered_frame.hit_test_for(position, true));
+            self.right_press_targets = through
+                .as_ref()
+                .map(|through| through.ids[..through.hover_hitbox_count].into());
+            return through;
+        }
+        let up = event.downcast_ref::<MouseUpEvent>()?;
+        if up.button != MouseButton::Right {
+            return None;
+        }
+        let targets = self.right_press_targets.take()?;
+        let mut through = self.rendered_frame.hit_test_for(position, true);
+        through.ids.truncate(through.hover_hitbox_count);
+        for target in targets {
+            if !through.ids.contains(&target) {
+                through.ids.push(target);
+            }
+        }
+        through.hover_hitbox_count = through.ids.len();
+        Some(through)
+    }
+
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
 
@@ -7899,6 +8023,11 @@ impl Window {
             return;
         }
 
+        // A nested dispatch from inside a listener starts from the plain hit test, and the one it
+        // replaced comes back when it returns, also while unwinding.
+        let scope = PressThroughScope::enter(&self.press_through);
+        let through = self.right_press_through(event);
+
         let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
         let wanted = event.type_id();
 
@@ -7913,6 +8042,12 @@ impl Window {
             if !cx.propagate_event {
                 break;
             }
+        }
+
+        // A right press goes on behind a layer that lets it through, from the bubble phase on, so
+        // the layer's own bubble handler runs first.
+        if let Some(through) = through {
+            scope.install(through);
         }
 
         // Bubble phase, where most normal handlers do their work.
@@ -7930,6 +8065,7 @@ impl Window {
         }
 
         self.rendered_frame.mouse_listeners = mouse_listeners;
+        drop(scope);
 
         if cx.has_active_drag() {
             if event.is::<MouseMoveEvent>() {
@@ -12824,6 +12960,346 @@ mod tests {
             assert_eq!(scrolls.borrow().len(), 1);
         })
         .unwrap();
+    }
+
+    use super::{HitTest, PressThroughScope};
+    use crate::{App, prelude::FluentBuilder as _};
+
+    /// A search field with a row beside it, not inside it, that names itself the field's active
+    /// descendant while it is lit.
+    struct BesideField {
+        field: FocusHandle,
+        /// Whether the row is drawn at all.
+        drawn: bool,
+        /// Whether the row claims to be the field's active descendant.
+        lit: bool,
+    }
+
+    impl Render for BesideField {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .id("field")
+                        .role(accesskit::Role::TextInput)
+                        .aria_label("Search")
+                        .track_focus(&self.field)
+                        .h(px(20.)),
+                )
+                .child(
+                    div()
+                        .id("list")
+                        .role(accesskit::Role::ListBox)
+                        .when(self.drawn, |this| {
+                            this.child(
+                                div()
+                                    .id("row")
+                                    .role(accesskit::Role::ListBoxOption)
+                                    .aria_label("First")
+                                    .when(self.lit, |this| {
+                                        this.aria_active_descendant_of(&self.field)
+                                    })
+                                    .h(px(20.)),
+                            )
+                        }),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn test_a_focused_field_names_a_row_beside_it_as_its_active_descendant(
+        cx: &mut TestAppContext,
+    ) {
+        // the field's node, the node of the row it names as its active descendant, and the node
+        // the update reports focused
+        let read = |drawn: bool, lit: bool, focused: bool, cx: &mut TestAppContext| {
+            let (_, cx) = cx.add_window_view(|_, cx| BesideField {
+                field: cx.focus_handle(),
+                drawn,
+                lit,
+            });
+            cx.update(|window, cx| {
+                let field = window
+                    .root::<BesideField>()
+                    .flatten()
+                    .expect("the window has a root")
+                    .read(cx)
+                    .field
+                    .clone();
+                if focused {
+                    window.focus(&field, cx);
+                }
+                window.set_a11y_active_for_test(true);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let update = window
+                    .a11y
+                    .last_tree_update()
+                    .expect("a screen reader is active");
+                let node = |label: &str| {
+                    update
+                        .nodes
+                        .iter()
+                        .find(|(_, node)| node.label() == Some(label))
+                        .map(|(id, node)| (*id, node.clone()))
+                };
+                let (field_id, field_node) = node("Search").expect("the field is in the tree");
+                let row = node("First").map(|(id, _)| id);
+                (field_id, field_node.active_descendant(), row, update.focus)
+            })
+        };
+
+        let (field, named, row, focus) = read(true, true, true, cx);
+        assert!(row.is_some(), "the row is drawn");
+        assert_eq!(named, row, "the field names the lit row beside it");
+        assert_eq!(focus, field, "the field keeps the focus");
+
+        let (_, named, _, _) = read(true, false, true, cx);
+        assert_eq!(named, None, "nothing lit, nothing named");
+
+        let (field, named, row, focus) = read(false, true, true, cx);
+        assert_eq!(row, None);
+        assert_eq!(named, None, "a row that is not drawn is not named");
+        assert_eq!(focus, field);
+
+        let (field, named, _, focus) = read(true, true, false, cx);
+        assert_eq!(named, None, "a field without the focus names nothing");
+        assert_ne!(focus, field);
+    }
+
+    /// A page with a row under a dismiss layer that lets right presses through.
+    struct UnderLayer {
+        log: Rc<RefCell<Vec<&'static str>>>,
+        /// Whether the layer only occludes, letting nothing through.
+        plain: bool,
+        /// Whether the layer's right press handler dispatches a pointer move of its own first.
+        nested: bool,
+    }
+
+    impl Render for UnderLayer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let entry = |what: &'static str| {
+                let log = self.log.clone();
+                move |_: &MouseDownEvent, _: &mut Window, _: &mut App| log.borrow_mut().push(what)
+            };
+            let up = |what: &'static str| {
+                let log = self.log.clone();
+                move |_: &MouseUpEvent, _: &mut Window, _: &mut App| log.borrow_mut().push(what)
+            };
+            let hovered = self.log.clone();
+            let nested = self.nested;
+            let layer_log = self.log.clone();
+            let layer = div()
+                .id("layer")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    layer_log.borrow_mut().push("layer right");
+                    if nested {
+                        window.dispatch_event(
+                            PlatformInput::MouseMove(MouseMoveEvent {
+                                position: event.position,
+                                pressed_button: Some(MouseButton::Right),
+                                modifiers: event.modifiers,
+                            }),
+                            cx,
+                        );
+                    }
+                })
+                .on_mouse_down(MouseButton::Left, entry("layer left"));
+            div()
+                .size_full()
+                .relative()
+                .child(
+                    div()
+                        .id("row")
+                        .size_full()
+                        .on_hover(move |hover, _, _| {
+                            if *hover {
+                                hovered.borrow_mut().push("row hovered");
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Right, entry("row right"))
+                        .on_mouse_up(MouseButton::Right, up("row right up"))
+                        .on_mouse_down(MouseButton::Left, entry("row left"))
+                        .on_mouse_up(MouseButton::Left, up("row left up"))
+                        .on_mouse_down(MouseButton::Middle, entry("row middle")),
+                )
+                .child(match self.plain {
+                    true => layer.occlude(),
+                    false => layer.occlude_except_right_press(),
+                })
+        }
+    }
+
+    /// Presses each button over the row under the layer, the layer staying up throughout, and
+    /// returns what heard them.
+    fn press_under_layer(plain: bool, nested: bool, cx: &mut TestAppContext) -> Vec<&'static str> {
+        use crate::Modifiers;
+
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let log = log.clone();
+            move |_, _| UnderLayer { log, plain, nested }
+        });
+        let at = point(px(10.), px(10.));
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+            cx.simulate_mouse_down(at, button, Modifiers::default());
+            cx.simulate_mouse_up(at, button, Modifiers::default());
+        }
+        cx.simulate_mouse_move(point(px(12.), px(12.)), None, Modifiers::default());
+        // a release with no press through before it stays at the layer
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+        log.take()
+    }
+
+    #[gpui::test]
+    fn test_a_right_press_reaches_through_a_layer_that_lets_it(cx: &mut TestAppContext) {
+        assert_eq!(
+            press_under_layer(false, false, cx),
+            ["layer left", "layer right", "row right", "row right up"],
+            "the row hears the whole right click after the layer, and nothing else"
+        );
+        assert_eq!(
+            press_under_layer(true, false, cx),
+            ["layer left", "layer right"],
+            "a layer that only occludes keeps every press"
+        );
+    }
+
+    #[gpui::test]
+    fn test_a_pointer_move_dispatched_by_the_layer_leaves_the_press_going_through(
+        cx: &mut TestAppContext,
+    ) {
+        assert_eq!(
+            press_under_layer(false, true, cx),
+            ["layer left", "layer right", "row right", "row right up"],
+        );
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, _| {
+                    assert!(
+                        window.press_through.borrow().is_none(),
+                        "nothing is left over"
+                    );
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn test_a_press_through_hit_test_does_not_outlive_a_panicking_listener() {
+        let slot: Rc<RefCell<Option<HitTest>>> = Rc::default();
+        let held = slot.clone();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let scope = PressThroughScope::enter(&held);
+            scope.install(HitTest::default());
+            panic!("a listener panicked");
+        }));
+        assert!(unwound.is_err());
+        assert!(slot.borrow().is_none());
+    }
+
+    /// Stops in two tab groups, drawn in the opposite order to the one Tab walks.
+    struct Stops {
+        handles: Vec<FocusHandle>,
+    }
+
+    impl Render for Stops {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let stop = |at: usize| {
+                div()
+                    .id(("stop", at))
+                    .track_focus(&self.handles[at])
+                    .size(px(10.))
+            };
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .tab_group()
+                        .tab_index(2)
+                        .key_context("Second")
+                        .child(stop(0))
+                        .child(stop(1)),
+                )
+                .child(
+                    div()
+                        .tab_group()
+                        .tab_index(1)
+                        .key_context("First")
+                        .child(stop(2))
+                        // not a tab stop, so Tab passes it by
+                        .child(stop(3)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn test_the_tab_order_is_read_without_moving_the_focus(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| Stops {
+            handles: (0..4)
+                .map(|at| cx.focus_handle().tab_stop(at != 3))
+                .collect(),
+        });
+        let handles = view.read_with(cx, |view, _| view.handles.clone());
+        cx.update(|window, cx| {
+            window.focus(&handles[1], cx);
+            window.draw(cx).clear(cx);
+        });
+
+        let (order, contexts, focused) = cx.update(|window, cx| {
+            let order = window.tab_order();
+            let contexts: Vec<Vec<String>> = order
+                .iter()
+                .map(|stop| {
+                    window
+                        .key_contexts_of(stop)
+                        .expect("a stop in the order is drawn")
+                        .iter()
+                        .map(|context| format!("{context:?}"))
+                        .collect()
+                })
+                .collect();
+            (order, contexts, window.focused(cx))
+        });
+        assert_eq!(focused.as_ref(), Some(&handles[1]), "the focus stays put");
+        assert_eq!(
+            order,
+            [handles[2].clone(), handles[0].clone(), handles[1].clone()]
+        );
+        assert!(contexts[0].iter().any(|context| context.contains("First")));
+        assert!(contexts[1].iter().any(|context| context.contains("Second")));
+
+        let walked = cx.update(|window, cx| {
+            window.blur(cx);
+            let mut walked: Vec<FocusHandle> = Vec::new();
+            loop {
+                window.focus_next(cx);
+                let Some(focused) = window.focused(cx) else {
+                    break;
+                };
+                if walked.contains(&focused) {
+                    break;
+                }
+                walked.push(focused);
+            }
+            walked
+        });
+        assert_eq!(order, walked, "the order is the one Tab walks");
+        cx.update(|window, cx| {
+            let undrawn = cx.focus_handle();
+            assert_eq!(
+                window.key_contexts_of(&undrawn),
+                None,
+                "an undrawn handle has none"
+            );
+        });
     }
 }
 

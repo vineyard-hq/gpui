@@ -101,29 +101,79 @@ impl TabStopMap {
         self.sorted = false;
     }
 
+    /// The tab stop after `focused_id`, round at the end. A handle drawn more than once is one
+    /// stop, at its latest insertion, as [`Self::order`] lists it.
     pub fn next(&mut self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
         self.ensure_sorted();
         let start = focused_id
             .and_then(|id| self.by_id.get(id))
             .map_or(0, |position| position + 1);
-        let node = self.nodes[start..]
-            .iter()
-            .chain(&self.nodes[..start])
-            .find(|node| node.tab_stop)?;
-        self.focus_handle_for_order(node)
+        let count = self.nodes.len();
+        let position = (start..count)
+            .chain(0..start.min(count))
+            .find(|position| self.is_stop(*position))?;
+        self.focus_handle_for_order(&self.nodes[position])
     }
 
+    /// The tab stop before `focused_id`, round at the start, with the same rule as [`Self::next`].
     pub fn prev(&mut self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
         self.ensure_sorted();
+        let count = self.nodes.len();
         let end = focused_id
             .and_then(|id| self.by_id.get(id).copied())
-            .unwrap_or(self.nodes.len());
-        let node = self.nodes[..end]
-            .iter()
+            .unwrap_or(count);
+        let position = (0..end)
             .rev()
-            .chain(self.nodes[end..].iter().rev())
-            .find(|node| node.tab_stop)?;
-        self.focus_handle_for_order(node)
+            .chain((end..count).rev())
+            .find(|position| self.is_stop(*position))?;
+        self.focus_handle_for_order(&self.nodes[position])
+    }
+
+    /// Whether the sorted node at `position` is a tab stop and the latest insertion of its
+    /// handle. Needs the map sorted.
+    fn is_stop(&self, position: usize) -> bool {
+        let node = &self.nodes[position];
+        node.tab_stop
+            && self
+                .focus_handle_at(node)
+                .is_some_and(|handle| self.by_id.get(&handle.id) == Some(&position))
+    }
+
+    /// The tab stops in the order [`Self::next`] walks them from no focus, each focus handle once,
+    /// at its latest insertion. Leaves the map as it is: when it is not sorted yet, it sorts a
+    /// copy.
+    pub fn order(&self) -> Vec<FocusHandle> {
+        let mut latest = FxHashMap::<FocusId, usize>::default();
+        for node in &self.nodes {
+            if let Some(handle) = self.focus_handle_at(node) {
+                let index = latest.entry(handle.id).or_insert(node.node_insertion_index);
+                *index = (*index).max(node.node_insertion_index);
+            }
+        }
+        let sorted;
+        let nodes = match self.sorted {
+            true => &self.nodes,
+            false => {
+                let mut copy = self.nodes.clone();
+                copy.sort_unstable();
+                sorted = copy;
+                &sorted
+            }
+        };
+        nodes
+            .iter()
+            .filter(|node| node.tab_stop)
+            .filter_map(|node| {
+                let handle = self.focus_handle_at(node)?;
+                (latest.get(&handle.id) == Some(&node.node_insertion_index)).then(|| handle.clone())
+            })
+            .collect()
+    }
+
+    fn focus_handle_at(&self, node: &TabStopNode) -> Option<&FocusHandle> {
+        self.insertion_history
+            .get(node.node_insertion_index)
+            .and_then(TabStopOperation::focus_handle)
     }
 
     fn ensure_sorted(&mut self) {
@@ -188,6 +238,45 @@ mod tests {
 
     use crate::{FocusHandle, FocusId, FocusMap, TabStopMap};
     use std::sync::Arc;
+
+    #[test]
+    fn test_a_handle_drawn_twice_is_one_stop_where_it_was_drawn_last() {
+        let focus_map = Arc::new(RwLock::new(FocusMap::default()));
+        let [a, b, c] =
+            std::array::from_fn(|_| FocusHandle::new(&focus_map).tab_stop(true).tab_index(0));
+        let mut map = TabStopMap::default();
+        // a is drawn in the group after b's, then again in the last group
+        for (group, handle) in [(3, &a), (1, &b), (2, &a), (4, &c)] {
+            map.begin_group(group);
+            map.insert(handle);
+            map.end_group();
+        }
+        let order = map.order();
+        assert_eq!(order, [b.clone(), a.clone(), c.clone()]);
+
+        let mut walked = Vec::new();
+        let mut at: Option<FocusId> = None;
+        while let Some(next) = map.next(at.as_ref()) {
+            if walked.contains(&next) {
+                break;
+            }
+            at = Some(next.id);
+            walked.push(next);
+        }
+        assert_eq!(walked, order, "Tab walks the order the map lists");
+
+        let mut back = Vec::new();
+        let mut at: Option<FocusId> = None;
+        while let Some(prev) = map.prev(at.as_ref()) {
+            if back.contains(&prev) {
+                break;
+            }
+            at = Some(prev.id);
+            back.push(prev);
+        }
+        back.reverse();
+        assert_eq!(back, order, "Shift-Tab walks it backwards");
+    }
 
     #[test]
     fn test_tab_handles() {
