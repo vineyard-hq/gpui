@@ -268,6 +268,14 @@ fn node_to_json(
         aria.insert("role_description".into(), json!(v));
     }
 
+    if let Some(v) = node.active_descendant() {
+        let v = ephemeral
+            .get(&v)
+            .cloned()
+            .unwrap_or_else(|| v.0.to_string());
+        aria.insert("active_descendant".into(), json!(v));
+    }
+
     // Boolean / enum states.
     if let Some(v) = node.is_selected() {
         aria.insert("selected".into(), json!(v));

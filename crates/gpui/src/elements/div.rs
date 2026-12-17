@@ -784,6 +784,15 @@ impl Interactivity {
         self.hitbox_behavior = HitboxBehavior::BlockMouseExceptScroll;
     }
 
+    /// Block the mouse from all interactions with elements behind this element's hitbox, except
+    /// that a right press also reaches them once this element's own bubble-phase handlers have
+    /// run. The imperative API equivalent to [`InteractiveElement::occlude_except_right_press`].
+    ///
+    /// See [`HitboxBehavior::BlockMouseExceptRightPress`] for details.
+    pub fn occlude_mouse_except_right_press(&mut self) {
+        self.hitbox_behavior = HitboxBehavior::BlockMouseExceptRightPress;
+    }
+
     fn has_pinch_listeners(&self) -> bool {
         !self.pinch_listeners.is_empty()
     }
@@ -1317,6 +1326,19 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    /// Block the mouse from all interactions with elements behind this element's hitbox, as
+    /// [`Self::occlude`] does, but let a right press reach them too, after this element's own
+    /// bubble-phase handlers have run. Meant for the dismiss layer behind a menu, so that a
+    /// right click elsewhere closes the menu and opens the context menu under the pointer in one
+    /// press. A handler that wants to keep the press calls `cx.stop_propagation()`. The fluent
+    /// API equivalent to [`Interactivity::occlude_mouse_except_right_press`].
+    ///
+    /// See [`HitboxBehavior::BlockMouseExceptRightPress`] for details.
+    fn occlude_except_right_press(mut self) -> Self {
+        self.interactivity().occlude_mouse_except_right_press();
+        self
+    }
+
     /// Set the given styles to be applied when this element, specifically, is focused.
     /// Requires that the element is focusable. Elements can be made focusable using [`InteractiveElement::track_focus`].
     fn focus(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self
@@ -1419,6 +1441,25 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// focused, the claim is ignored.
     fn aria_active_descendant(mut self) -> Self {
         self.interactivity().report_active_descendant_focus = true;
+        self
+    }
+
+    /// Report this element as the active descendant of the element that tracks `focus`, wherever
+    /// that element sits in the tree, while it holds focus.
+    ///
+    /// This is the `aria-activedescendant` pattern for a focused element whose highlighted
+    /// choice is drawn beside it rather than inside it, such as a search field over a list of
+    /// results. GPUI writes AccessKit's `active_descendant` on the focused element's own node, so
+    /// that element keeps the focus (a text field keeps its caret and its value) while assistive
+    /// technology announces this one as the item in focus.
+    ///
+    /// Both elements need an id and a [`role`][Self::role] to have nodes. The claim is ignored
+    /// when the element tracking `focus` is not the focused node this frame, and when this
+    /// element is not drawn. Set it on at most one element per focus handle each frame; the last
+    /// claim wins. [`Self::aria_active_descendant`] on a node the focused one encloses takes
+    /// precedence.
+    fn aria_active_descendant_of(mut self, focus: &FocusHandle) -> Self {
+        self.interactivity().active_descendant_of = Some(focus.id);
         self
     }
 
@@ -2352,6 +2393,7 @@ pub struct Interactivity {
         Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
     pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
     pub(crate) report_active_descendant_focus: bool,
+    pub(crate) active_descendant_of: Option<crate::FocusId>,
     pub(crate) override_role: Option<accesskit::Role>,
     pub(crate) aria: AriaProperties,
 
@@ -2508,6 +2550,14 @@ impl Interactivity {
                     .a11y
                     .set_active_descendant(global_id.accesskit_node_id());
             }
+        }
+        if let Some(owner) = self.active_descendant_of
+            && window.a11y.is_active()
+            && let Some(global_id) = global_id
+        {
+            window
+                .a11y
+                .set_active_descendant_of(global_id.accesskit_node_id(), owner);
         }
         window.with_optional_element_state::<InteractiveElementState, _>(
             global_id,

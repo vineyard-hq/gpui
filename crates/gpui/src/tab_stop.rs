@@ -126,6 +126,43 @@ impl TabStopMap {
         self.focus_handle_for_order(node)
     }
 
+    /// The tab stops in the order [`Self::next`] walks them from no focus, each focus handle once,
+    /// at its latest insertion. Leaves the map as it is: when it is not sorted yet, it sorts a
+    /// copy.
+    pub fn order(&self) -> Vec<FocusHandle> {
+        let mut latest = FxHashMap::<FocusId, usize>::default();
+        for node in &self.nodes {
+            if let Some(handle) = self.focus_handle_at(node) {
+                let index = latest.entry(handle.id).or_insert(node.node_insertion_index);
+                *index = (*index).max(node.node_insertion_index);
+            }
+        }
+        let sorted;
+        let nodes = match self.sorted {
+            true => &self.nodes,
+            false => {
+                let mut copy = self.nodes.clone();
+                copy.sort_unstable();
+                sorted = copy;
+                &sorted
+            }
+        };
+        nodes
+            .iter()
+            .filter(|node| node.tab_stop)
+            .filter_map(|node| {
+                let handle = self.focus_handle_at(node)?;
+                (latest.get(&handle.id) == Some(&node.node_insertion_index)).then(|| handle.clone())
+            })
+            .collect()
+    }
+
+    fn focus_handle_at(&self, node: &TabStopNode) -> Option<&FocusHandle> {
+        self.insertion_history
+            .get(node.node_insertion_index)
+            .and_then(TabStopOperation::focus_handle)
+    }
+
     fn ensure_sorted(&mut self) {
         if self.sorted {
             return;
