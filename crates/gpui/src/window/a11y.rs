@@ -201,6 +201,31 @@ pub(crate) fn device_rect(bounds: Bounds<Pixels>, scale: f32) -> accesskit::Rect
     }
 }
 
+/// Computes the root window's visible geometry in device pixels, excluding client-side
+/// decoration insets on untiled edges.
+pub(crate) fn root_bounds(
+    viewport_size: Size<Pixels>,
+    decorations: Decorations,
+    client_inset: Option<Pixels>,
+    scale_factor: f32,
+) -> accesskit::Rect {
+    let mut bounds = Bounds::new(Point::default(), viewport_size);
+    if let (Decorations::Client { tiling }, Some(inset)) = (decorations, client_inset) {
+        let left = if tiling.left { px(0.) } else { inset };
+        let right = if tiling.right { px(0.) } else { inset };
+        let top = if tiling.top { px(0.) } else { inset };
+        let bottom = if tiling.bottom { px(0.) } else { inset };
+        bounds = Bounds::new(
+            point(left, top),
+            size(
+                (bounds.size.width - left - right).max(px(0.)),
+                (bounds.size.height - top - bottom).max(px(0.)),
+            ),
+        );
+    }
+    device_rect(bounds, scale_factor)
+}
+
 /// Per-window accessibility state.
 ///
 /// Manages the AccessKit tree that is built each frame and the mappings
@@ -520,10 +545,12 @@ impl A11y {
     /// on the frame after.
     pub(crate) fn end_frame(
         &mut self,
+        root_bounds: accesskit::Rect,
         frame: debug::FrameDebugInfo,
         next_frame: &mut A11yFrame,
     ) -> TreeUpdate {
         let named = self.active_descendant_of_focus();
+        self.nodes.set_root_bounds(root_bounds);
         let update = self.nodes.finalize(named);
         self.debug.capture(
             &update,
@@ -767,6 +794,13 @@ impl A11yNodeBuilder {
         self.nodes_stack.push((root_node, None));
         self.focus = None;
         self.active_descendant = None;
+    }
+
+    /// Sets the root node's device-pixel bounds before [`Self::finalize`] pops it.
+    fn set_root_bounds(&mut self, root_bounds: accesskit::Rect) {
+        if let Some((root, _)) = self.nodes_stack.first_mut() {
+            root.set_bounds(root_bounds);
+        }
     }
 
     /// Returns whether a node with the given ID has been pushed in this frame.
@@ -1088,7 +1122,10 @@ mod tests {
             scale_factor: 1.,
             tab_stop_count: 0,
         };
-        (a11y.end_frame(info, next), start..end)
+        (
+            a11y.end_frame(accesskit::Rect::default(), info, next),
+            start..end,
+        )
     }
 
     fn live_of(update: &accesskit::TreeUpdate, id: NodeId) -> Option<accesskit::Live> {
@@ -1144,6 +1181,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn root_node_carries_frame_bounds() {
+        let bounds = accesskit::Rect::new(12.0, 12.0, 954.0, 1036.0);
+        let mut a11y = new_a11y();
+
+        let update = a11y.end_frame(bounds, Default::default(), &mut Default::default());
+        let root = update
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (*id == ROOT_NODE_ID).then_some(node))
+            .expect("root node missing from update");
+        assert_eq!(root.bounds(), Some(bounds));
+    }
+
+    #[test]
+    fn root_bounds_applies_client_inset_and_tiling() {
+        use super::root_bounds;
+        use crate::{Decorations, Tiling, px, size};
+
+        let viewport = size(px(1000.), px(800.));
+
+        // Server decorations ignore client_inset.
+        assert_eq!(
+            root_bounds(viewport, Decorations::Server, Some(px(12.)), 2.0),
+            accesskit::Rect::new(0.0, 0.0, 2000.0, 1600.0)
+        );
+
+        // Floating client decorations inset all four edges and scale to device pixels.
+        assert_eq!(
+            root_bounds(
+                viewport,
+                Decorations::Client {
+                    tiling: Tiling::default(),
+                },
+                Some(px(12.)),
+                2.0,
+            ),
+            accesskit::Rect::new(24.0, 24.0, 1976.0, 1576.0)
+        );
+
+        // Tiled edges keep zero inset while untiled edges keep client_inset.
+        let tiling = Tiling {
+            left: true,
+            top: true,
+            right: false,
+            bottom: false,
+        };
+        assert_eq!(
+            root_bounds(viewport, Decorations::Client { tiling }, Some(px(10.)), 1.5),
+            accesskit::Rect::new(0.0, 0.0, 1485.0, 1185.0)
+        );
+
+        // Oversized insets clamp width and height to zero rather than going negative.
+        assert_eq!(
+            root_bounds(
+                size(px(10.), px(8.)),
+                Decorations::Client {
+                    tiling: Tiling::default(),
+                },
+                Some(px(20.)),
+                1.0,
+            ),
+            accesskit::Rect::new(20.0, 20.0, 20.0, 20.0)
+        );
     }
 
     #[test]
@@ -1387,7 +1490,11 @@ mod tests {
         a11y.nodes.pop(); // c
         a11y.nodes.pop(); // b
 
-        let update = a11y.end_frame(Default::default(), &mut Default::default());
+        let update = a11y.end_frame(
+            accesskit::Rect::default(),
+            Default::default(),
+            &mut Default::default(),
+        );
         assert_eq!(update.focus, a);
     }
 }
