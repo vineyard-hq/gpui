@@ -8,7 +8,7 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Backdrop,
+    AsyncApp, AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Backdrop,
     BackdropTint, Background, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners,
     CursorHideMode, CursorStyle, DEPTH_PREPASS, Decorations, DevicePixels, DispatchActionListener,
     DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter,
@@ -2332,6 +2332,48 @@ pub(crate) struct ElementStateBox {
     pub(crate) frame: u64,
 }
 
+/// Tells a window that the platform moved or resized it. A platform can deliver either while
+/// the app is already borrowed, as Windows does when a call made during an update pumps sent
+/// messages. A report dropped there would leave the window laid out for its old bounds until
+/// something else moved it, so it runs once that update has finished instead. `waiting` holds
+/// whether such a report is already queued: one is enough, since it reads the bounds when it
+/// runs.
+fn report_bounds_changed(
+    handle: AnyWindowHandle,
+    cx: &AsyncApp,
+    waiting: &Rc<Cell<bool>>,
+    what: &'static str,
+) {
+    let report = move |cx: &mut AsyncApp| {
+        handle
+            .update(cx, |_, window, cx| window.bounds_changed(cx))
+            .with_context(|| format!("handling {what} for window {:?}", handle.window_id()))
+    };
+    let Err(error) = report(&mut cx.clone()) else {
+        return;
+    };
+    if !error.is::<crate::app::AppBorrowError>() {
+        Err::<(), _>(error).log_err();
+        return;
+    }
+    if waiting.replace(true) {
+        return;
+    }
+    log::debug!(
+        "deferring {what} report for window {:?} until the app is free",
+        handle.window_id()
+    );
+    let waiting = waiting.clone();
+    let executor = cx.foreground_executor().clone();
+    let mut cx = cx.clone();
+    executor
+        .spawn(async move {
+            waiting.set(false);
+            report(&mut cx).log_err();
+        })
+        .detach();
+}
+
 fn default_bounds(
     active_window_bounds: Option<WindowBounds>,
     display: Option<&dyn PlatformDisplay>,
@@ -2950,23 +2992,16 @@ impl Window {
                     .log_err();
             }
         }));
+        let bounds_report_waiting = Rc::new(Cell::new(false));
         platform_window.on_resize(Box::new({
-            let mut cx = cx.to_async();
-            move |_, _| {
-                handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .with_context(|| format!("handling resize for window {:?}", handle.window_id()))
-                    .log_err();
-            }
+            let cx = cx.to_async();
+            let waiting = bounds_report_waiting.clone();
+            move |_, _| report_bounds_changed(handle, &cx, &waiting, "resize")
         }));
         platform_window.on_moved(Box::new({
-            let mut cx = cx.to_async();
-            move || {
-                handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .with_context(|| format!("handling move for window {:?}", handle.window_id()))
-                    .log_err();
-            }
+            let cx = cx.to_async();
+            let waiting = bounds_report_waiting;
+            move || report_bounds_changed(handle, &cx, &waiting, "move")
         }));
         platform_window.on_display_changed(Box::new({
             let cx = cx.to_async();
@@ -12542,6 +12577,36 @@ mod tests {
         let resized = window_state(&mut cx);
         assert_eq!(resized.0, scale_factor * 2.);
         assert_eq!(resized.2, size(px(400.), px(300.)));
+    }
+
+    #[test]
+    fn test_resize_reported_while_the_app_is_borrowed_still_reaches_the_window() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| EmptyView);
+        let handle: AnyWindowHandle = window.into();
+        let viewport = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, _| window.viewport_size())
+                .unwrap()
+        };
+        let mut platform_window = cx.test_window(handle);
+
+        // Windows delivers a resize in the middle of an update when a call made there pumps sent
+        // messages. The platform holds the new size from then on, and the window must follow.
+        let before = viewport(&mut cx);
+        let resized = size(before.width + px(120.), before.height + px(80.));
+        cx.update(|_| platform_window.simulate_resize(resized));
+        assert_eq!(
+            viewport(&mut cx),
+            before,
+            "the report cannot run inside the update that holds the app"
+        );
+
+        cx.run_until_parked();
+        assert_eq!(viewport(&mut cx), resized);
+
+        // A resize delivered with the app free is still reported at once.
+        cx.simulate_window_resize(handle, before);
+        assert_eq!(viewport(&mut cx), before);
     }
 
     /// Sets the window's zoom from `zoom` on every render, as an app that keeps it in step with a

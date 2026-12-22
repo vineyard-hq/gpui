@@ -92,7 +92,9 @@ pub struct AppCell {
     borrow_origin: Cell<Option<(&'static std::panic::Location<'static>, &'static str)>>,
 }
 
-struct AppBorrowError {
+/// The app was asked for while something on the same thread already holds it, as when the
+/// platform delivers an event in the middle of an update.
+pub(crate) struct AppBorrowError {
     attempted: &'static std::panic::Location<'static>,
     kind: &'static str,
     origin: Option<(&'static std::panic::Location<'static>, &'static str)>,
